@@ -149,6 +149,44 @@ hermes mcp add codex-gateway --preset codex-gateway
 - `codex_approval_list`
 - `codex_approval_respond`
 
+## GBrain, GStack, And Obsidian
+
+Codex tasks launched through this gateway inherit the local Codex runtime's MCP
+configuration, including the user-level `gbrain` stdio server when present in
+`~/.codex/config.toml`. The gateway still strips credential-shaped environment
+variables before launching Codex, so GBrain connection secrets must live in
+GBrain's own private config (`~/.gbrain/config.json`), not in task prompts,
+gateway config, or environment overrides.
+
+Recommended local GBrain entry for Codex:
+
+```toml
+[mcp_servers.gbrain]
+command = "/Users/chaseungjae/.bun/bin/gbrain"
+args = ["serve"]
+startup_timeout_sec = 15.0
+
+[mcp_servers.gbrain.env]
+GBRAIN_DISABLE_DIRECT_POOL = "1"
+GBRAIN_PREPARE = "false"
+```
+
+For code work, ask Codex to use GStack's `/sync-gbrain` guidance only for code
+repos and gstack memory sources. For the Obsidian/Speak knowledge base, use the
+Obsidian repo's own `ask-kb` and `sync-gbrain-vault` skills because that vault
+has a host-specific mirror/materialization layer for GBrain-native slugs, links,
+and timeline entries.
+
+If Hermes needs Discord-driven Codex tasks over the Obsidian vault, explicitly
+add the vault path to `~/.hermes-codex-gateway/config.yaml` first and keep the
+worktree clean. Then use a read-only task for questions:
+
+```text
+Use the Obsidian ask-kb workflow in /Users/chaseungjae/Desktop/projects/obsidian.
+Run the healthcheck first, ask the question through scripts/ask_kb.py, and cite
+canonical vault notes. Do not edit files.
+```
+
 ## State
 
 - Config: `~/.hermes-codex-gateway/config.yaml`
