@@ -26,6 +26,7 @@ Each task log should include:
 ## Projects
 
 - [GBrain Supabase recovery](projects/gbrain-supabase-recovery/README.md)
+- [Hermes Agent maintenance](projects/hermes-agent-maintenance/README.md)
 - [Hermes Codex Gateway](projects/hermes-codex-gateway/README.md)
 - [Hermes agent session logging](projects/hermes-agent-session-logging/README.md)
 - [oh-my-opencode departments orchestrator](projects/oh-my-opencode-departments/README.md)
