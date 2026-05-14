@@ -308,6 +308,7 @@ discord:
   ignored_channels: []            # Channel IDs where bot never responds
   no_thread_channels: []          # Channel IDs where bot responds without threading
   channel_prompts: {}             # Per-channel ephemeral system prompts
+  channel_skill_bindings: []      # Auto-load skills for dedicated channels/forums
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
     roles: false                  # @role pings (default: false)
@@ -420,6 +421,30 @@ Behavior:
 - Exact thread/channel ID matches win.
 - If a message arrives inside a thread or forum post and that thread has no explicit entry, Hermes falls back to the parent channel/forum ID.
 - Prompts are applied ephemerally at runtime, so changing them affects future turns immediately without rewriting past session history.
+
+#### `discord.channel_skill_bindings`
+
+**Type:** list — **Default:** `[]`
+
+Auto-load one or more skills whenever a new Hermes session starts in a matching Discord channel, thread, or forum post. Unlike `channel_prompts`, skill bindings inject the skill content once at session start and then persist in that conversation history.
+
+```yaml
+discord:
+  channel_skill_bindings:
+    # Dedicated engineering channel
+    - id: "1234567890"
+      skills:
+        - engineering-department
+    # Short form for a single skill
+    - id: "9876543210"
+      skill: codebase-inspection
+```
+
+Behavior:
+- Exact thread/channel ID matches win.
+- If a message arrives inside a thread or forum post and that thread has no explicit binding, Hermes falls back to the parent channel/forum ID.
+- Bindings apply only when a session starts. Use `/new` after changing bindings if a channel already has an active session.
+- Combine with `channel_prompts` for per-channel operating rules such as workspace, safety, or reporting expectations.
 
 #### `group_sessions_per_user`
 
@@ -697,5 +722,4 @@ Leave `everyone` and `roles` at `false` unless you know exactly why you need the
 :::
 
 For more information on securing your Hermes Agent deployment, see the [Security Guide](../security.md).
-
 

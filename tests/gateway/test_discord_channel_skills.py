@@ -62,3 +62,30 @@ class TestResolveChannelSkills:
             ]
         }
         assert adapter._resolve_channel_skills("100") == ["a", "b", "c"]
+
+
+def test_config_bridges_discord_channel_skill_bindings(monkeypatch, tmp_path):
+    """Top-level discord.channel_skill_bindings becomes platform extra config."""
+    import yaml
+    from gateway.config import Platform, load_gateway_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.dump(
+            {
+                "discord": {
+                    "channel_skill_bindings": [
+                        {"id": "123", "skills": ["engineering-department"]},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    config = load_gateway_config()
+
+    assert config.platforms[Platform.DISCORD].extra["channel_skill_bindings"] == [
+        {"id": "123", "skills": ["engineering-department"]},
+    ]
