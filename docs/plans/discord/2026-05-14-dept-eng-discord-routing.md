@@ -6,9 +6,10 @@ Owner: Hermes Agent
 
 ## Problem
 
-Messages sent to Discord `#dept-eng` are not being handled by Hermes Agent,
-while the existing department channels are handled without requiring a bot
-mention.
+Originally, messages sent to Discord `#dept-eng` were not being handled by
+Hermes Agent, while the existing department channels were handled without
+requiring a bot mention. A follow-up bug then made `#dept-eng` answer in loose
+channel messages instead of the parent request thread.
 
 The discovered channel identity is:
 
