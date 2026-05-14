@@ -1,7 +1,7 @@
 # Ticket A: Engineering Department + Discord Agent Spec & Implementation Notes
 
 Date: 2026-05-14
-Status: MVP implemented as Hermes-side routing, skill, and documentation
+Status: MVP implemented; amended with thread-backed kanban sync for `#dept-eng`
 Owner: smartwater_goldfish
 
 ## Summary
@@ -9,13 +9,16 @@ Owner: smartwater_goldfish
 The Engineering Department is a dedicated Hermes operating mode for making
 safe, reviewable code changes to Hermes Agent and other allowlisted local Git
 workspaces from Discord. It is not a new privileged daemon. It is a thin
-policy, routing, and prompt layer over the existing Hermes gateway, Discord
-adapter, skill auto-loading, and Hermes Codex Gateway.
+policy, routing, prompt, and ticket-sync layer over the existing Hermes gateway,
+Discord adapter, skill auto-loading, kanban store, and Hermes Codex Gateway.
 
 The MVP uses existing primitives:
 
 - Discord channel or forum post receives an authorized message.
 - Discord adapter resolves `channel_skill_bindings` and `channel_prompts`.
+- For `#dept-eng`, the adapter auto-creates a Discord thread for top-level
+  requests and the gateway maps that thread to a kanban ticket through
+  `discord.channel_kanban_bindings`.
 - Gateway auto-loads the `engineering-department` skill at new session start.
 - The agent uses the registered `codex-gateway` MCP tools for `read_only` or
   `workspace_write` Codex tasks.
@@ -29,6 +32,7 @@ Discord engineering channel
   -> gateway.platforms.discord.DiscordAdapter
   -> MessageEvent(auto_skill=["engineering-department"], channel_prompt=...)
   -> gateway.run.GatewayRunner
+  -> Hermes kanban ticket mapped by Discord thread/message source
   -> AIAgent with channel context and enabled toolsets
   -> MCP server: codex-gateway
   -> hermes_cli.codex_gateway.TaskRunner
@@ -124,6 +128,9 @@ discord:
 
 For Discord forum channels, bind the parent forum ID so posts inherit the skill.
 For a one-off thread override, bind the thread ID directly.
+Do not put engineering channels that need durable ticket tracking in
+`DISCORD_NO_THREAD_CHANNELS`; they need thread-backed replies so one request
+maps cleanly to one kanban ticket.
 
 ## Permission Model
 
@@ -217,6 +224,9 @@ Implemented in this change:
 - Added `discord.channel_skill_bindings` to default config for discoverability.
 - Documented Discord channel skill bindings in the Discord messaging guide.
 - Added a config bridge test for Discord `channel_skill_bindings`.
+- Later `#dept-eng` follow-up: added `discord.channel_kanban_bindings`,
+  thread-backed replies, source idempotency, comments, terminal notifications,
+  and running/done/blocked ticket status sync.
 
 Not implemented in this change:
 

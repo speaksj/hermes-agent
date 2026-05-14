@@ -18,3 +18,11 @@ Do not use this directory for:
 Legacy plan notes still exist in top-level `plans/` and `.plans/`; new plans
 should be added here.
 
+## Current Buckets
+
+- `discord/`: Discord gateway routing, department-lane, and thread-backed
+  kanban-sync plans.
+- `kanban/`: Kanban dispatcher, ticket lifecycle, and GBrain reflection plans.
+
+Standalone files in this directory are cross-cutting plans that do not yet need
+a topic bucket.

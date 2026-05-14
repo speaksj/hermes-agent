@@ -67,6 +67,8 @@ docs/
   README.md                  # Internal documentation index
   codex-gateway.md           # Local Codex bridge runbook
   plans/                     # Active design notes and ticket specs
+    discord/                 # Discord gateway and department-lane plans
+    kanban/                  # Kanban dispatcher and ticket lifecycle plans
   session-logs/              # Operator execution logs
 
 website/docs/
@@ -97,6 +99,7 @@ Implemented:
 
 - Added `docs/README.md` as the internal docs index.
 - Added `docs/plans/README.md` to define the canonical plan location.
+- Grouped related Discord gateway plans under `docs/plans/discord/`.
 - Added `skills/README.md` to clarify bundled skill placement.
 - Added `optional-skills/README.md` to clarify optional skill placement.
 - Added `plugins/README.md` to explain plugin families without changing plugin
@@ -150,4 +153,3 @@ Design review:
 - Generate or update a skills catalog after any new bundled skill lands.
 - Add a top-level maintainer map that points from ownership areas to tests.
 - Consider `docs/development/` only if internal docs outgrow the simple index.
-

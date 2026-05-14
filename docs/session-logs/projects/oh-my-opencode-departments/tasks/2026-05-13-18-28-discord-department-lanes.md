@@ -5,6 +5,11 @@
 Set up Hermes-aware Discord department lanes so department work can be routed
 through dedicated channels instead of a single general chat.
 
+Historical note: this log records the first direct-channel department-lane
+setup. The later `#dept-eng` engineering lane intentionally differs: it uses
+auto-created Discord threads plus `discord.channel_kanban_bindings` so each
+engineering request has a stable thread-backed kanban ticket.
+
 ## What Changed
 
 - Confirmed the existing `dept-doug` channel and used it as the pattern.
@@ -57,3 +62,6 @@ through dedicated channels instead of a single general chat.
   one and forget the other.
 - Add department-specific `hermes kanban notify-subscribe` recipes once task
   boards are stable.
+- For engineering-style channels that require durable ticket sync, prefer
+  thread-backed handling and `discord.channel_kanban_bindings` instead of
+  adding the channel to `DISCORD_NO_THREAD_CHANNELS`.

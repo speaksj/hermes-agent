@@ -12419,9 +12419,10 @@ class GatewayRunner:
         try:
             from hermes_cli import kanban_db as _kb
 
-            board = binding.get("board") or binding.get("board_slug") or None
-            if board:
-                _kb.init_db(board=str(board))
+            board_slug = str(binding.get("board") or binding.get("board_slug") or "").strip()
+            board = board_slug or None
+            if board is not None:
+                _kb.init_db(board=board)
             else:
                 _kb.init_db()
             idempotency_key = self._kanban_origin_key(event, source)
@@ -12429,33 +12430,42 @@ class GatewayRunner:
             assignee = binding.get("assignee")
             tenant = binding.get("tenant")
             priority = int(binding.get("priority", 0) or 0)
-            ttl_seconds = int(binding.get("claim_ttl_seconds", _kb.DEFAULT_CLAIM_TTL_SECONDS) or _kb.DEFAULT_CLAIM_TTL_SECONDS)
+            ttl_seconds = int(
+                binding.get("claim_ttl_seconds", _kb.DEFAULT_CLAIM_TTL_SECONDS)
+                or _kb.DEFAULT_CLAIM_TTL_SECONDS
+            )
             skills = self._binding_list(binding, "skills", "skill")
-            author = f"gateway:{getattr(source.platform, 'value', source.platform)}"
+            platform = str(getattr(source.platform, "value", source.platform) or "unknown")
+            gateway_actor = f"gateway:{platform}"
+            author = gateway_actor
             if getattr(source, "user_name", None):
                 author = f"{author}:{source.user_name}"
+            user_comment = self._kanban_user_comment_for_event(event, source)
 
-            with _kb.connect(board=str(board) if board else None) as conn:
+            with _kb.connect(board=board) as conn:
                 existing = _kb.find_task_by_idempotency_key(conn, idempotency_key)
-                task_id = _kb.create_task(
-                    conn,
-                    title=self._kanban_title_for_event(event),
-                    body=self._kanban_user_comment_for_event(event, source),
-                    assignee=str(assignee).strip() if assignee else None,
-                    created_by=author,
-                    workspace_kind=workspace_kind,
-                    workspace_path=workspace_path,
-                    tenant=str(tenant).strip() if tenant else None,
-                    priority=priority,
-                    idempotency_key=idempotency_key,
-                    skills=skills,
-                )
+                if existing:
+                    task_id = existing.id
+                else:
+                    task_id = _kb.create_task(
+                        conn,
+                        title=self._kanban_title_for_event(event),
+                        body=user_comment,
+                        assignee=str(assignee).strip() if assignee else None,
+                        created_by=author,
+                        workspace_kind=workspace_kind,
+                        workspace_path=workspace_path,
+                        tenant=str(tenant).strip() if tenant else None,
+                        priority=priority,
+                        idempotency_key=idempotency_key,
+                        skills=skills,
+                    )
                 run_id = None
                 if track_status:
                     run_id = _kb.begin_gateway_task_run(
                         conn,
                         task_id,
-                        claimer=f"gateway:{getattr(source.platform, 'value', source.platform)}",
+                        claimer=gateway_actor,
                         ttl_seconds=ttl_seconds,
                         profile=str(binding.get("profile") or assignee or "gateway"),
                     )
@@ -12463,22 +12473,24 @@ class GatewayRunner:
                     conn,
                     task_id,
                     author=author,
-                    body=self._kanban_user_comment_for_event(event, source),
+                    body=user_comment,
                 )
-                platform = getattr(source.platform, "value", source.platform)
                 _kb.add_notify_sub(
                     conn,
                     task_id=task_id,
-                    platform=str(platform).lower(),
+                    platform=platform.lower(),
                     chat_id=str(getattr(source, "chat_id", "") or ""),
                     thread_id=str(getattr(source, "thread_id", "") or "") or None,
                     user_id=str(getattr(source, "user_id", "") or "") or None,
-                    notifier_profile=getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),
+                    notifier_profile=(
+                        getattr(self, "_kanban_notifier_profile", None)
+                        or self._active_profile_name()
+                    ),
                 )
                 task = _kb.get_task(conn, task_id)
             return {
                 "task_id": task_id,
-                "board": str(board) if board else None,
+                "board": board,
                 "binding": binding,
                 "idempotency_key": idempotency_key,
                 "run_id": run_id,
@@ -12553,7 +12565,6 @@ class GatewayRunner:
             "- This Discord thread/message is mapped to that ticket. Keep user-visible status, "
             "comments, and final handoff consistent with the board."
         )
-
 
     # ------------------------------------------------------------------
     # /approve & /deny — explicit dangerous-command approval

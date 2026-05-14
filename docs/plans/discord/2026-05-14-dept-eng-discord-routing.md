@@ -16,41 +16,52 @@ The discovered channel identity is:
 - Channel: `#dept-eng`
 - Channel ID: `1504325971132813312`
 
-## Current Behavior
+## Original Observed Behavior
 
-The live runtime config has a dedicated set of department channels wired in
-three places:
+Before this fix, the live runtime config had a dedicated set of department
+channels wired in three places:
 
 - `~/.hermes/config.yaml` `discord.free_response_channels`
 - `~/.hermes/config.yaml` `discord.channel_prompts`
 - `~/.hermes/.env` `DISCORD_ALLOWED_CHANNELS` and
   `DISCORD_NO_THREAD_CHANNELS`
 
-The six existing department channels are present in those runtime gates, but
-`#dept-eng` is absent. Because `DISCORD_ALLOWED_CHANNELS` is set, Discord
-messages in `#dept-eng` are ignored before the normal handler can emit a
-`MessageEvent`. Because `discord.require_mention` is also true, unmentioned
-messages would still need `#dept-eng` in `free_response_channels` even if the
-allowlist were fixed.
+The six existing department channels were present in those runtime gates, but
+`#dept-eng` was absent. Because `DISCORD_ALLOWED_CHANNELS` was set, Discord
+messages in `#dept-eng` were ignored before the normal handler could emit a
+`MessageEvent`. Because `discord.require_mention` was also true, unmentioned
+messages still needed `#dept-eng` in `free_response_channels` once the
+allowlist was fixed.
+
+After the first routing fix, `#dept-eng` began answering requests but inherited
+the direct-channel `DISCORD_NO_THREAD_CHANNELS` pattern from routine department
+lanes. That made Hermes post loose messages in `#dept-eng` instead of answering
+inside a per-request parent thread, and it prevented a stable one-thread to
+one-kanban-ticket mapping.
 
 ## Root Cause
 
-This is configuration drift, not a missing Discord adapter feature.
+The original non-responsiveness was configuration drift, not a missing Discord
+adapter feature. The follow-up loose-message bug was an incorrect runtime
+channel-mode choice for engineering work: `#dept-eng` needed auto-threading,
+not the direct-channel no-thread behavior used by casual department lanes.
 
 The Hermes Discord adapter already supports all primitives needed by
 `#dept-eng`:
 
 - channel allowlists and ignored-channel deny lists
 - free-response mention bypass
-- no-thread direct channel replies
+- auto-threaded replies with a per-channel no-thread opt-out
 - per-channel prompts
 - per-channel skill bindings with parent thread fallback
+- per-channel kanban bindings with parent thread fallback
 
 The engineering department skill also already exists at
 `skills/software-development/engineering-department/SKILL.md`. The live
-`#dept-eng` channel was created after the other department lanes and never
-received the same allowlist, free-response, no-thread, prompt, and skill
-binding entries.
+`#dept-eng` channel was created after the other department lanes and initially
+missed the allowlist, free-response, prompt, and skill binding entries. It then
+needed a separate engineering-specific correction: remove it from
+`DISCORD_NO_THREAD_CHANNELS` and bind it to kanban ticket sync.
 
 ## Target Behavior
 
@@ -171,6 +182,9 @@ scripts/run_tests.sh \
   tests/gateway/test_discord_channel_skills.py \
   tests/gateway/test_discord_channel_prompts.py \
   tests/gateway/test_discord_free_response.py \
+  tests/gateway/test_discord_channel_controls.py \
+  tests/gateway/test_discord_reply_mode.py \
+  tests/gateway/test_kanban_notifier.py \
   -q
 ```
 
@@ -206,8 +220,8 @@ Engineering review pass:
 3. Update live `~/.hermes/.env` with the `#dept-eng` allowed-channel entry and
    remove it from `DISCORD_NO_THREAD_CHANNELS`.
 4. Run focused tests and coverage.
-5. Commit and push the repo changes.
-6. Relaunch Hermes Agent.
+5. Relaunch Hermes Agent.
+6. Commit and push the repo changes.
 7. Verify Hermes gateway status and inspect recent logs for startup errors.
 
 ## Implementation Notes
@@ -247,8 +261,10 @@ env -u DISCORD_ALLOWED_CHANNELS -u DISCORD_NO_THREAD_CHANNELS \
   tests/gateway/test_discord_channel_prompts.py \
   tests/gateway/test_discord_free_response.py \
   tests/gateway/test_discord_channel_controls.py \
+  tests/gateway/test_discord_reply_mode.py \
+  tests/gateway/test_kanban_notifier.py \
   -q
-# 57 passed
+# 99 passed
 
 env -u DISCORD_ALLOWED_CHANNELS -u DISCORD_NO_THREAD_CHANNELS \
   venv/bin/python -m coverage run \

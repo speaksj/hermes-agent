@@ -11,6 +11,12 @@ was to make routine department office-hours messages work end-to-end in Discord
 without requiring an explicit bot mention and without hiding replies in
 auto-created per-message threads.
 
+Historical note: this direct-channel behavior remains accurate for the routine
+office-hours department lanes listed below. It is not the current contract for
+`#dept-eng`, which intentionally stays out of `DISCORD_NO_THREAD_CHANNELS` so
+Hermes can answer inside an auto-created parent thread and keep that thread in
+sync with one kanban ticket.
+
 ## What Changed
 
 - Confirmed the five new private Discord channels existed in `sj_agents_server`:
@@ -48,9 +54,13 @@ auto-created per-message threads.
 - After the env allowlist fix, Hermes began processing department messages, but
   `DISCORD_AUTO_THREAD=true` caused first responses to go into auto-created
   threads instead of the department channel.
-- `DISCORD_NO_THREAD_CHANNELS` is the right operational fit for department lanes:
-  direct channel responses keep office-hours context visible and reduce hidden
-  reply surfaces.
+- `DISCORD_NO_THREAD_CHANNELS` is the right operational fit for routine
+  office-hours department lanes: direct channel responses keep casual context
+  visible and reduce hidden reply surfaces.
+- Engineering-style channels with durable work tracking have a different
+  contract: leave the channel out of `DISCORD_NO_THREAD_CHANNELS`, bind the
+  parent channel through `discord.channel_kanban_bindings`, and let the gateway
+  maintain one ticket per Discord thread.
 - Restarting Hermes while a department request is active can send an interruption
   notice into the active chat:
 
@@ -149,6 +159,8 @@ response ready: platform=discord chat=1504246351356100768 time=5.1s api_calls=1 
   - success reaction
   - direct in-channel response
   - no auto-thread creation
+- Add a separate engineering-lane probe that asserts top-level requests create
+  a thread, inherit the parent channel skill/prompt, and sync to a kanban ticket.
 - Consider making Hermes warn at startup when `discord.free_response_channels`
   contains IDs excluded by `DISCORD_ALLOWED_CHANNELS`.
 - Consider moving department-lane configuration into one generated source of
