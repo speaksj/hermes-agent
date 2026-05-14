@@ -1072,9 +1072,10 @@ class TestSharedBoardPaths:
             completed_at=None,
             workspace_kind="scratch",
             workspace_path=None,
-            claim_lock=None,
+            claim_lock="host:worker",
             claim_expires=None,
             tenant=None,
+            current_run_id=7,
         )
         kb._default_spawn(task, str(tmp_path / "ws"))
 

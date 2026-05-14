@@ -93,6 +93,11 @@ from toolsets import get_toolset_names
 VALID_STATUSES = {"triage", "todo", "ready", "running", "blocked", "done", "archived"}
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
+_DURABLE_ENGINEERING_SKILLS = {
+    "engineering-department",
+    "hermes-agent",
+    "autopilot",
+}
 
 # A running task's claim is valid for 15 minutes; after that the next
 # dispatcher tick reclaims it.  Workers that outlive this window should call
@@ -671,6 +676,10 @@ class Task:
                 row["max_retries"] if "max_retries" in keys else None
             ),
         )
+
+
+class KanbanWorkerContextError(RuntimeError):
+    """Raised when a worker launch is missing durable Kanban context."""
 
 
 @dataclass
@@ -2876,6 +2885,117 @@ def set_workspace_path(
         )
 
 
+def _durable_engineering_skills(task: Task) -> list[str]:
+    skills = task.skills or []
+    return [
+        str(skill)
+        for skill in skills
+        if str(skill).casefold() in _DURABLE_ENGINEERING_SKILLS
+    ]
+
+
+def validate_worker_launch_context(task: Task, workspace: str | Path) -> None:
+    """Validate the context required before spawning a Kanban worker.
+
+    This is intentionally stricter than generic task creation: only claimed
+    dispatcher launches should reach this point. The goal is to fail before a
+    model starts work when the task/run/workspace context is incomplete.
+    """
+    missing: list[str] = []
+    if not getattr(task, "id", None):
+        missing.append("task id")
+    if task.current_run_id is None:
+        missing.append("current_run_id / HERMES_KANBAN_RUN_ID")
+    if not task.claim_lock:
+        missing.append("claim_lock / HERMES_KANBAN_CLAIM_LOCK")
+
+    workspace_text = str(workspace or "").strip()
+    if not workspace_text:
+        missing.append("HERMES_KANBAN_WORKSPACE")
+    else:
+        workspace_path = Path(workspace_text).expanduser()
+        if not workspace_path.is_absolute():
+            raise KanbanWorkerContextError(
+                f"task {task.id} resolved non-absolute workspace "
+                f"{workspace_text!r}; Kanban workers require an explicit "
+                "absolute workspace path before launch"
+            )
+
+    if missing:
+        raise KanbanWorkerContextError(
+            f"task {task.id or '(unknown)'} is missing Kanban worker context: "
+            f"{', '.join(missing)}. Claim the task via the dispatcher before "
+            "launching a worker so HERMES_KANBAN_TASK, HERMES_KANBAN_RUN_ID, "
+            "HERMES_KANBAN_CLAIM_LOCK, and HERMES_KANBAN_WORKSPACE are all set."
+        )
+
+    durable_skills = _durable_engineering_skills(task)
+    if durable_skills and (task.workspace_kind or "scratch") == "scratch":
+        skills_text = ", ".join(durable_skills)
+        raise KanbanWorkerContextError(
+            f"task {task.id} force-loads durable engineering skill(s) "
+            f"{skills_text} but uses a scratch workspace. Create or update the "
+            "task with an explicit persistent workspace such as "
+            "`--workspace dir:/abs/path/to/repo` (workspace_kind='dir' and an "
+            "absolute workspace_path) before dispatch."
+        )
+
+
+def validate_worker_environment_context() -> None:
+    """Validate this process' Kanban worker env before the first model call."""
+    task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not task_id:
+        raise KanbanWorkerContextError(
+            "HERMES_KANBAN_TASK is missing; start worker runs through the "
+            "Kanban dispatcher instead of launching the kanban-worker lifecycle "
+            "directly."
+        )
+
+    workspace = (os.environ.get("HERMES_KANBAN_WORKSPACE") or "").strip()
+    if not workspace:
+        raise KanbanWorkerContextError(
+            f"Kanban worker {task_id} is missing HERMES_KANBAN_WORKSPACE. "
+            "Recreate the task with an explicit workspace and let the "
+            "dispatcher launch it."
+        )
+    if not Path(workspace).expanduser().is_absolute():
+        raise KanbanWorkerContextError(
+            f"Kanban worker {task_id} has non-absolute "
+            f"HERMES_KANBAN_WORKSPACE={workspace!r}; use an absolute path."
+        )
+
+    conn = connect()
+    try:
+        task = get_task(conn, task_id)
+    finally:
+        conn.close()
+    if task is None:
+        raise KanbanWorkerContextError(
+            f"No persisted Kanban task {task_id!r} exists in "
+            f"{kanban_db_path()}. Start durable worker runs by creating a "
+            "Kanban task first, then let the dispatcher launch the worker."
+        )
+
+    if task.current_run_id is None or not task.claim_lock:
+        raise KanbanWorkerContextError(
+            f"Kanban task {task_id} is not currently claimed by the "
+            "dispatcher. Worker runs must start from a claimed task with an "
+            "active run id and claim lock."
+        )
+
+    run_id = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+    if not run_id:
+        raise KanbanWorkerContextError(
+            f"Kanban task {task_id} has active run {task.current_run_id} "
+            "but HERMES_KANBAN_RUN_ID is missing from the worker env."
+        )
+    if run_id != str(task.current_run_id):
+        raise KanbanWorkerContextError(
+            f"Kanban task {task_id} active run is {task.current_run_id}, "
+            f"but HERMES_KANBAN_RUN_ID={run_id!r}."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Dispatcher (one-shot pass)
 # ---------------------------------------------------------------------------
@@ -3340,7 +3460,10 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 protocol_violation = True
                 error_text = (
                     "worker exited cleanly (rc=0) without calling "
-                    "kanban_complete or kanban_block — protocol violation"
+                    "kanban_complete or kanban_block — protocol violation. "
+                    "If the task lacked repo/workspace context or needed "
+                    "clarification, the worker must call kanban_block with an "
+                    "actionable reason instead of answering conversationally."
                 )
                 event_kind = "protocol_violation"
                 event_payload = {
@@ -3815,6 +3938,18 @@ def dispatch_once(
             continue
         # Persist the resolved workspace path so the worker can cd there.
         set_workspace_path(conn, claimed.id, str(workspace))
+        try:
+            validate_worker_launch_context(claimed, workspace)
+        except KanbanWorkerContextError as exc:
+            auto = _record_spawn_failure(
+                conn,
+                claimed.id,
+                str(exc),
+                failure_limit=1,
+            )
+            if auto:
+                result.auto_blocked.append(claimed.id)
+            continue
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
         try:
             # Back-compat: older spawn_fn signatures accept only
@@ -3923,6 +4058,7 @@ def _default_spawn(
     import subprocess
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
+    validate_worker_launch_context(task, workspace)
 
     from hermes_cli.profiles import normalize_profile_name
 
@@ -3953,6 +4089,7 @@ def _default_spawn(
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
     env["HERMES_KANBAN_WORKSPACE"] = workspace
+    env["HERMES_KANBAN_WORKER"] = "1"
     if task.current_run_id is not None:
         env["HERMES_KANBAN_RUN_ID"] = str(task.current_run_id)
     if task.claim_lock:

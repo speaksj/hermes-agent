@@ -2659,7 +2659,8 @@ def test_default_spawn_auto_loads_kanban_worker_skill(kanban_home, monkeypatch):
     try:
         tid = kb.create_task(conn, title="skill-loading test",
                              assignee="some-profile")
-        task = kb.get_task(conn, tid)
+        task = kb.claim_task(conn, tid)
+        assert task is not None
         workspace = kb.resolve_workspace(task)
         pid = kb._default_spawn(task, str(workspace))
         assert pid == 99999
@@ -2677,6 +2678,93 @@ def test_default_spawn_auto_loads_kanban_worker_skill(kanban_home, monkeypatch):
     env = captured["env"]
     assert env.get("HERMES_KANBAN_TASK") == tid
     assert env.get("HERMES_PROFILE") == "some-profile"
+
+
+def test_default_spawn_rejects_unclaimed_task_context(kanban_home, monkeypatch):
+    """Direct worker launch without a claimed task/run is rejected before
+    a subprocess can start and later trip protocol_violation."""
+    started = False
+
+    def fake_popen(*args, **kwargs):
+        nonlocal started
+        started = True
+        raise AssertionError("Popen should not run without worker context")
+
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="unclaimed", assignee="worker")
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        workspace = kb.resolve_workspace(task)
+        with pytest.raises(kb.KanbanWorkerContextError, match="current_run_id"):
+            kb._default_spawn(task, str(workspace))
+    finally:
+        conn.close()
+
+    assert started is False
+
+
+def test_engineering_department_task_requires_explicit_workspace(
+    kanban_home, all_assignees_spawnable
+):
+    """Hermes-core engineering tasks block with an actionable diagnostic
+    instead of launching in an empty scratch directory."""
+    spawned = []
+
+    def fake_spawn(task, workspace):
+        spawned.append((task.id, workspace))
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="K2 engineering work",
+            assignee="engineer",
+            skills=["engineering-department", "hermes-agent"],
+        )
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        task = kb.get_task(conn, tid)
+        events = kb.list_events(conn, tid)
+
+    assert spawned == []
+    assert tid in res.auto_blocked
+    assert task.status == "blocked"
+    assert "scratch workspace" in (task.last_failure_error or "")
+    assert any(e.kind == "gave_up" for e in events)
+
+
+def test_hermes_core_task_can_dispatch_with_dir_workspace_and_forced_skills(
+    kanban_home, all_assignees_spawnable, tmp_path
+):
+    """The migration path is explicit: persisted task, durable repo
+    workspace, and force-loaded context skills."""
+    repo = tmp_path / "hermes-agent"
+    repo.mkdir()
+    spawns = []
+
+    def fake_spawn(task, workspace):
+        spawns.append((task.id, task.skills, workspace))
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="Hermes Agent K2",
+            assignee="engineer",
+            workspace_kind="dir",
+            workspace_path=str(repo),
+            skills=["engineering-department", "hermes-agent"],
+        )
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        task = kb.get_task(conn, tid)
+
+    assert res.auto_blocked == []
+    assert spawns == [
+        (tid, ["engineering-department", "hermes-agent"], str(repo.resolve()))
+    ]
+    assert task.status == "running"
+    assert task.workspace_kind == "dir"
+    assert task.workspace_path == str(repo.resolve())
 
 
 
@@ -2809,7 +2897,8 @@ def test_default_spawn_appends_per_task_skills(kanban_home, monkeypatch):
             assignee="linguist",
             skills=["translation", "github-code-review"],
         )
-        task = kb.get_task(conn, tid)
+        task = kb.claim_task(conn, tid)
+        assert task is not None
         workspace = kb.resolve_workspace(task)
         kb._default_spawn(task, str(workspace))
     finally:
@@ -2855,7 +2944,8 @@ def test_default_spawn_dedupes_kanban_worker_from_task_skills(kanban_home, monke
             conn, title="dup", assignee="x",
             skills=["kanban-worker", "translation"],
         )
-        task = kb.get_task(conn, tid)
+        task = kb.claim_task(conn, tid)
+        assert task is not None
         workspace = kb.resolve_workspace(task)
         kb._default_spawn(task, str(workspace))
     finally:
@@ -2881,6 +2971,22 @@ def test_cli_create_skill_flag_repeatable(kanban_home):
     with kb.connect() as conn:
         task = kb.get_task(conn, tid)
     assert task.skills == ["translation", "github-code-review"]
+
+
+def test_cli_create_dir_workspace_with_engineering_skills(kanban_home, tmp_path):
+    """Hermes-core work can be created with dir:<repo> plus forced skills."""
+    repo = tmp_path / "hermes-agent"
+    repo.mkdir()
+    out = run_slash(
+        f"create 'K2' --assignee engineer --workspace dir:{repo} "
+        "--skill engineering-department --skill hermes-agent --json"
+    )
+    tid = json.loads(out)["id"]
+    with kb.connect() as conn:
+        task = kb.get_task(conn, tid)
+    assert task.workspace_kind == "dir"
+    assert task.workspace_path == str(repo)
+    assert task.skills == ["engineering-department", "hermes-agent"]
 
 
 def test_cli_create_without_skill_flag_leaves_none(kanban_home):
@@ -3998,6 +4104,12 @@ def test_detect_crashed_workers_protocol_violation_auto_blocks(kanban_home):
         )
         assert "kanban_complete" in (task.last_failure_error or ""), (
             f"expected protocol-violation message, got {task.last_failure_error!r}"
+        )
+        assert "workspace context" in (task.last_failure_error or ""), (
+            f"expected actionable diagnostic, got {task.last_failure_error!r}"
+        )
+        assert "kanban_block" in (task.last_failure_error or ""), (
+            f"expected block guidance, got {task.last_failure_error!r}"
         )
 
         events = kb.list_events(conn, tid)

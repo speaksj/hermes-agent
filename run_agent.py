@@ -1855,6 +1855,20 @@ class AIAgent:
                     print(f"   ❌ Disabled toolsets: {', '.join(disabled_toolsets)}")
         elif not self.quiet_mode:
             print("🛠️  No tools loaded (all tools filtered out or unavailable)")
+
+        if os.environ.get("HERMES_KANBAN_TASK"):
+            try:
+                from hermes_cli.kanban_db import validate_worker_environment_context
+
+                validate_worker_environment_context()
+            except Exception as exc:
+                raise RuntimeError(f"Invalid Kanban worker context: {exc}") from exc
+            if "kanban_show" not in self.valid_tool_names:
+                raise RuntimeError(
+                    "Invalid Kanban worker context: HERMES_KANBAN_TASK is set "
+                    "but kanban_show is not available. Enable the kanban tools "
+                    "for dispatcher-spawned workers or remove the worker env."
+                )
         
         # Check tool requirements
         if self.tools and not self.quiet_mode:
@@ -5864,11 +5878,14 @@ class AIAgent:
             tool_guidance.append(SESSION_SEARCH_GUIDANCE)
         if "skill_manage" in self.valid_tool_names:
             tool_guidance.append(SKILLS_GUIDANCE)
-        # Kanban worker/orchestrator lifecycle — only present when the
-        # dispatcher spawned this process (kanban_show check_fn gates on
-        # HERMES_KANBAN_TASK env var). Normal chat sessions never see
-        # this block.
-        if "kanban_show" in self.valid_tool_names:
+        # Kanban worker lifecycle — only present when the dispatcher
+        # spawned this process with a concrete task id. Orchestrator
+        # profiles can opt into the kanban toolset without being told
+        # they were assigned a single worker task.
+        if (
+            os.environ.get("HERMES_KANBAN_TASK")
+            and "kanban_show" in self.valid_tool_names
+        ):
             tool_guidance.append(KANBAN_GUIDANCE)
         if tool_guidance:
             stable_parts.append(" ".join(tool_guidance))

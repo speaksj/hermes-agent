@@ -874,12 +874,25 @@ def test_kanban_guidance_not_in_normal_prompt(monkeypatch, tmp_path):
 def test_kanban_guidance_in_worker_prompt(monkeypatch, tmp_path):
     """A worker session (HERMES_KANBAN_TASK set) MUST have the full
     lifecycle guidance in its system prompt."""
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fake")
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     from pathlib import Path as _P
     monkeypatch.setattr(_P, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="prompt worker", assignee="test-worker")
+        task = kb.claim_task(conn, tid)
+        assert task is not None
+        workspace = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, workspace)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
 
     from run_agent import AIAgent
     a = AIAgent(
@@ -899,6 +912,85 @@ def test_kanban_guidance_in_worker_prompt(monkeypatch, tmp_path):
     assert "kanban_create" in prompt
     # Anti-shell guidance
     assert "Do not shell out" in prompt or "tools — they work" in prompt
+
+
+def test_kanban_worker_startup_rejects_missing_workspace(monkeypatch, tmp_path):
+    """A worker-shaped process must fail before model work if task context
+    exists but the dispatcher did not provide an explicit workspace."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_missing_workspace")
+    monkeypatch.delenv("HERMES_KANBAN_WORKSPACE", raising=False)
+    from pathlib import Path as _P
+    monkeypatch.setattr(_P, "home", lambda: tmp_path)
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
+
+    from run_agent import AIAgent
+    with pytest.raises(RuntimeError, match="HERMES_KANBAN_WORKSPACE"):
+        AIAgent(
+            api_key="test",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+
+
+def test_kanban_worker_startup_rejects_missing_persisted_task(monkeypatch, tmp_path):
+    """A worker-shaped process must point at a real kanban DB row."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_missing_row")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    from pathlib import Path as _P
+    monkeypatch.setattr(_P, "home", lambda: tmp_path)
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
+
+    from run_agent import AIAgent
+    with pytest.raises(RuntimeError, match="No persisted Kanban task"):
+        AIAgent(
+            api_key="test",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+
+
+def test_kanban_worker_startup_rejects_unclaimed_task(monkeypatch, tmp_path):
+    """A persisted task row is not enough; it must be dispatcher-claimed."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    from pathlib import Path as _P
+    monkeypatch.setattr(_P, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="unclaimed", assignee="worker")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
+
+    from run_agent import AIAgent
+    with pytest.raises(RuntimeError, match="not currently claimed"):
+        AIAgent(
+            api_key="test",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
 
 
 def test_kanban_guidance_prompt_size_bounded(monkeypatch, tmp_path):

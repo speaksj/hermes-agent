@@ -353,9 +353,10 @@ class TestWorkerSpawnEnv:
             completed_at=None,
             workspace_kind="scratch",
             workspace_path=None,
-            claim_lock=None,
+            claim_lock="host:worker",
             claim_expires=None,
             tenant=None,
+            current_run_id=7,
         )
 
         kb._default_spawn(task, str(fresh_home / "ws"), board="spawntest")
@@ -393,9 +394,10 @@ class TestWorkerSpawnEnv:
             completed_at=None,
             workspace_kind="scratch",
             workspace_path=None,
-            claim_lock=None,
+            claim_lock="host:worker",
             claim_expires=None,
             tenant=None,
+            current_run_id=8,
         )
         kb._default_spawn(task, str(fresh_home / "ws"), board=None)
         env = captured["env"]
