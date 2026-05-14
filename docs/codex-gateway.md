@@ -21,7 +21,9 @@ It deliberately does not expose the Codex app-server directly.
 
 ## Current Status
 
-Ready for Discord/Hermes testing after the Hermes gateway process is restarted.
+Ready for Discord/Hermes engineering work. The Hermes gateway service has been
+restarted after MCP registration, and the gateway policy allowlists both the
+Hermes repo and the local engineering workspace.
 
 Implemented in this slice:
 
@@ -68,6 +70,43 @@ hermes codex-gateway capabilities
 hermes codex-gateway probe
 hermes codex-gateway task start --workspace /Users/chaseungjae/.hermes/hermes-agent --mode read_only --wait "Read pyproject.toml and answer with only the project name and version."
 ```
+
+## Engineering Workspace
+
+The primary Discord-driven engineering workspace is:
+
+```text
+/Users/chaseungjae/vibed-projects
+```
+
+It is a private GitHub repo:
+
+```text
+https://github.com/ch920425/vibed-projects
+```
+
+The Hermes agent checkout is mirrored privately at:
+
+```text
+https://github.com/ch920425/hermes-agent
+```
+
+Gateway policy:
+
+```yaml
+policy:
+  allowed_workspaces:
+    - /Users/chaseungjae/.hermes/hermes-agent
+    - /Users/chaseungjae/vibed-projects
+  allow_workspace_write: true
+  allow_dirty_worktree: false
+  require_git_workspace: true
+```
+
+For reliable write-mode work, create each project as a Git repo under
+`/Users/chaseungjae/vibed-projects` and keep the target repo clean before asking
+Codex to run `workspace_write` tasks. The gateway intentionally blocks dirty
+worktrees by default.
 
 The MCP server is registered as:
 
@@ -132,4 +171,17 @@ Expected result:
 
 ```text
 hermes-agent 0.13.0
+```
+
+Workspace-write engineering prompt:
+
+```text
+Use the codex-gateway MCP tool to start a workspace_write Codex task in /Users/chaseungjae/vibed-projects. Ask Codex to inspect the repo, propose an engineering plan, implement the next safe change, run tests, and report the result. Poll until complete.
+```
+
+For a child project repo, replace the workspace path with that child repo path,
+for example:
+
+```text
+/Users/chaseungjae/vibed-projects/my-app
 ```
