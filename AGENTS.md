@@ -582,8 +582,10 @@ Two parallel surfaces:
 operating contract for trusted Discord engineering channels and Codex Gateway
 workspace-write tasks. Prefer binding it with `discord.channel_skill_bindings`
 and a narrow `discord.channel_prompts` entry instead of adding Discord-specific
-core logic. The channel binding is routing only; writes still flow through
-Hermes/Codex Gateway allowlists, sandbox policy, and approvals.
+core logic. Department-style Discord channels also need the channel ID in the
+free-response, allowed-channel, and no-thread runtime gates when mention-free
+direct replies are expected. The channel binding is routing only; writes still
+flow through Hermes/Codex Gateway allowlists, sandbox policy, and approvals.
 
 When reviewing skill PRs, check which directory they target — heavy-dep or
 niche skills belong in `optional-skills/`.

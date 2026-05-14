@@ -1,0 +1,261 @@
+"""Regression tests for the trusted Discord #dept-eng routing contract."""
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+import sys
+
+import pytest
+
+from gateway.config import PlatformConfig
+
+
+DEPT_ENG_CHANNEL_ID = "1504325971132813312"
+GENERAL_CHANNEL_ID = "1504183414784528396"
+ENG_PROMPT = "Department context: ENG (eng).\nTreat this as engineering intake."
+
+
+def _ensure_discord_mock():
+    """Install a mock discord module when discord.py isn't available."""
+    if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
+        return
+
+    discord_mod = MagicMock()
+    discord_mod.Intents.default.return_value = MagicMock()
+    discord_mod.Client = MagicMock
+    discord_mod.File = MagicMock
+    discord_mod.DMChannel = type("DMChannel", (), {})
+    discord_mod.Thread = type("Thread", (), {})
+    discord_mod.ForumChannel = type("ForumChannel", (), {})
+    discord_mod.MessageType = SimpleNamespace(default="default", reply="reply")
+    discord_mod.ui = SimpleNamespace(View=object, button=lambda *a, **k: (lambda fn: fn), Button=object)
+    discord_mod.ButtonStyle = SimpleNamespace(
+        success=1,
+        primary=2,
+        secondary=2,
+        danger=3,
+        green=1,
+        grey=2,
+        blurple=2,
+        red=3,
+    )
+    discord_mod.Color = SimpleNamespace(
+        orange=lambda: 1,
+        green=lambda: 2,
+        blue=lambda: 3,
+        red=lambda: 4,
+        purple=lambda: 5,
+    )
+    discord_mod.Interaction = object
+    discord_mod.Embed = MagicMock
+    discord_mod.app_commands = SimpleNamespace(
+        describe=lambda **kwargs: (lambda fn: fn),
+        choices=lambda **kwargs: (lambda fn: fn),
+        Choice=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+
+    ext_mod = MagicMock()
+    commands_mod = MagicMock()
+    commands_mod.Bot = MagicMock
+    ext_mod.commands = commands_mod
+
+    sys.modules.setdefault("discord", discord_mod)
+    sys.modules.setdefault("discord.ext", ext_mod)
+    sys.modules.setdefault("discord.ext.commands", commands_mod)
+
+
+_ensure_discord_mock()
+
+import gateway.platforms.discord as discord_platform  # noqa: E402
+from gateway.config import Platform, load_gateway_config  # noqa: E402
+from gateway.platforms.discord import DiscordAdapter  # noqa: E402
+
+
+class FakeTextChannel:
+    def __init__(self, channel_id: str = DEPT_ENG_CHANNEL_ID, name: str = "dept-eng"):
+        self.id = int(channel_id)
+        self.name = name
+        self.guild = SimpleNamespace(id=100, name="sj_agents_server")
+        self.topic = None
+
+
+class FakeThread:
+    def __init__(self, channel_id: str = "1504327000000000000", name: str = "thread", parent=None):
+        self.id = int(channel_id)
+        self.name = name
+        self.parent = parent
+        self.parent_id = getattr(parent, "id", None)
+        self.guild = getattr(parent, "guild", None) or SimpleNamespace(id=100, name="sj_agents_server")
+        self.topic = None
+
+
+@pytest.fixture
+def adapter(monkeypatch):
+    monkeypatch.setattr(discord_platform.discord, "Thread", FakeThread, raising=False)
+
+    config = PlatformConfig(enabled=True, token="fake-token")
+    adapter = DiscordAdapter(config)
+    adapter._client = SimpleNamespace(user=SimpleNamespace(id=999, bot=True))
+    adapter._text_batch_delay_seconds = 0
+    adapter.config.extra = {
+        "require_mention": True,
+        "free_response_channels": [DEPT_ENG_CHANNEL_ID],
+        "channel_skill_bindings": [
+            {"id": DEPT_ENG_CHANNEL_ID, "skills": ["engineering-department"]},
+        ],
+        "channel_prompts": {
+            DEPT_ENG_CHANNEL_ID: ENG_PROMPT,
+        },
+    }
+    adapter.handle_message = AsyncMock()
+    return adapter
+
+
+def make_message(*, channel, content: str, mentions=None):
+    author = SimpleNamespace(id=42, display_name="smartwater_goldfish", name="smartwater_goldfish", bot=False)
+    return SimpleNamespace(
+        id=123,
+        content=content,
+        mentions=list(mentions or []),
+        attachments=[],
+        reference=None,
+        created_at=datetime.now(timezone.utc),
+        channel=channel,
+        author=author,
+        guild=getattr(channel, "guild", None),
+        type=discord_platform.discord.MessageType.default,
+    )
+
+
+def _set_department_env(monkeypatch, *, allowed=True, no_thread=True):
+    allowed_channels = [GENERAL_CHANNEL_ID]
+    if allowed:
+        allowed_channels.append(DEPT_ENG_CHANNEL_ID)
+
+    monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", ",".join(allowed_channels))
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", DEPT_ENG_CHANNEL_ID if no_thread else "")
+    monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+
+
+@pytest.mark.asyncio
+async def test_dept_eng_accepts_unmentioned_message_with_skill_prompt_and_inline_reply(adapter, monkeypatch):
+    _set_department_env(monkeypatch)
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(parent=FakeTextChannel()))
+
+    message = make_message(
+        channel=FakeTextChannel(),
+        content="investigate a Hermes gateway bug",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_not_awaited()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.text == "investigate a Hermes gateway bug"
+    assert event.source.chat_id == DEPT_ENG_CHANNEL_ID
+    assert event.source.chat_type == "group"
+    assert event.auto_skill == ["engineering-department"]
+    assert event.channel_prompt == ENG_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_dept_eng_allowed_channel_drift_blocks_even_when_free_response(adapter, monkeypatch):
+    _set_department_env(monkeypatch, allowed=False)
+
+    message = make_message(
+        channel=FakeTextChannel(),
+        content="this should be blocked by the env allowlist",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dept_eng_free_response_drift_blocks_unmentioned_messages(adapter, monkeypatch):
+    _set_department_env(monkeypatch)
+    adapter.config.extra["free_response_channels"] = []
+
+    message = make_message(
+        channel=FakeTextChannel(),
+        content="this should still need a bot mention",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dept_eng_parent_thread_inherits_skill_prompt_and_free_response(adapter, monkeypatch):
+    _set_department_env(monkeypatch)
+    parent = FakeTextChannel()
+    thread = FakeThread(name="follow-up", parent=parent)
+
+    message = make_message(
+        channel=thread,
+        content="follow-up from an engineering thread",
+    )
+
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_id == str(thread.id)
+    assert event.source.parent_chat_id == DEPT_ENG_CHANNEL_ID
+    assert event.source.chat_type == "thread"
+    assert event.auto_skill == ["engineering-department"]
+    assert event.channel_prompt == ENG_PROMPT
+
+
+def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
+    import os
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "\n".join(
+            [
+                "discord:",
+                "  require_mention: true",
+                "  free_response_channels:",
+                f"    - '{DEPT_ENG_CHANNEL_ID}'",
+                "  allowed_channels:",
+                f"    - '{GENERAL_CHANNEL_ID}'",
+                f"    - '{DEPT_ENG_CHANNEL_ID}'",
+                "  no_thread_channels:",
+                f"    - '{DEPT_ENG_CHANNEL_ID}'",
+                "  channel_skill_bindings:",
+                f"    - id: '{DEPT_ENG_CHANNEL_ID}'",
+                "      skills:",
+                "        - engineering-department",
+                "  channel_prompts:",
+                f"    '{DEPT_ENG_CHANNEL_ID}': |",
+                "      Department context: ENG (eng).",
+                "      Treat this as engineering intake.",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Use empty setenv calls rather than delenv so pytest restores variables
+    # that load_gateway_config writes directly into os.environ.
+    monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "")
+    monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", "")
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "")
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "")
+
+    config = load_gateway_config()
+    extra = config.platforms[Platform.DISCORD].extra
+
+    assert extra["require_mention"] is True
+    assert extra["free_response_channels"] == [DEPT_ENG_CHANNEL_ID]
+    assert extra["channel_skill_bindings"] == [
+        {"id": DEPT_ENG_CHANNEL_ID, "skills": ["engineering-department"]},
+    ]
+    assert extra["channel_prompts"][DEPT_ENG_CHANNEL_ID].startswith("Department context: ENG")
+    assert os.getenv("DISCORD_ALLOWED_CHANNELS") == f"{GENERAL_CHANNEL_ID},{DEPT_ENG_CHANNEL_ID}"
+    assert os.getenv("DISCORD_NO_THREAD_CHANNELS") == DEPT_ENG_CHANNEL_ID

@@ -48,6 +48,12 @@ From Discord, bind the skill to a trusted channel:
 
 ```yaml
 discord:
+  allowed_channels:
+    - "ENGINEERING_CHANNEL_ID"
+  free_response_channels:
+    - "ENGINEERING_CHANNEL_ID"
+  no_thread_channels:
+    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
@@ -58,6 +64,10 @@ discord:
       workspaces only. Prefer codex-gateway MCP tools for Codex tasks. Keep
       changes small, test them, and report files plus residual risk.
 ```
+
+If `DISCORD_ALLOWED_CHANNELS` or `DISCORD_NO_THREAD_CHANNELS` are set in the
+runtime `.env`, add the same channel ID there too. Env vars win over
+`config.yaml` defaults.
 
 ## Quick Reference
 
@@ -144,4 +154,3 @@ scripts/run_tests.sh tests/gateway/test_discord_channel_skills.py -q
 
 Final responses must include changed files, verification results, and any
 unresolved risks.
-
