@@ -23,6 +23,13 @@ import pytest
 from gateway.platforms.discord import DiscordAdapter
 
 
+@pytest.fixture(autouse=True)
+def _clear_discord_channel_env(monkeypatch):
+    """These role-scope tests should not inherit channel allow/deny gates."""
+    monkeypatch.delenv("DISCORD_ALLOWED_CHANNELS", raising=False)
+    monkeypatch.delenv("DISCORD_IGNORED_CHANNELS", raising=False)
+
+
 def _set_dm_role_auth_guild(monkeypatch, guild_id=None):
     """Stub ``hermes_cli.config.read_raw_config`` so ``_read_dm_role_auth_guild``
     resolves to ``guild_id`` (or None for the opt-out default).

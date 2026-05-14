@@ -96,6 +96,18 @@ class FakeTree:
         return [SimpleNamespace(name=n) for n in self.commands]
 
 
+@pytest.fixture(autouse=True)
+def _clear_discord_channel_env(monkeypatch):
+    """Keep channel gate env from leaking into direct _handle_message tests."""
+    for name in (
+        "DISCORD_ALLOWED_CHANNELS",
+        "DISCORD_IGNORED_CHANNELS",
+        "DISCORD_NO_THREAD_CHANNELS",
+        "DISCORD_STRICT_THREAD_CHANNELS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def adapter():
     config = PlatformConfig(enabled=True, token="***")
@@ -590,7 +602,7 @@ async def test_auto_create_thread_falls_back_to_seed_message(adapter):
     seed_message.create_thread.assert_awaited_once_with(
         name="Hello",
         auto_archive_duration=1440,
-        reason="Auto-threaded from mention by Jezza",
+        reason="Auto-threaded from message by Jezza",
     )
 
 
@@ -980,4 +992,3 @@ def test_register_skill_command_autocomplete_filters_by_name_and_description(ada
     # (covered in other tests). The autocomplete filter itself is exercised
     # via direct function call in the real-discord integration path.
     assert skill_cmd.callback is not None
-

@@ -781,6 +781,8 @@ def load_gateway_config() -> GatewayConfig:
                     bridged["require_mention"] = platform_cfg["require_mention"]
                 if "free_response_channels" in platform_cfg:
                     bridged["free_response_channels"] = platform_cfg["free_response_channels"]
+                if plat == Platform.DISCORD and "strict_thread_channels" in platform_cfg:
+                    bridged["strict_thread_channels"] = platform_cfg["strict_thread_channels"]
                 if "mention_patterns" in platform_cfg:
                     bridged["mention_patterns"] = platform_cfg["mention_patterns"]
                 if "dm_policy" in platform_cfg:
@@ -881,6 +883,13 @@ def load_gateway_config() -> GatewayConfig:
                     if isinstance(ntc, list):
                         ntc = ",".join(str(v) for v in ntc)
                     os.environ["DISCORD_NO_THREAD_CHANNELS"] = str(ntc)
+                # strict_thread_channels: channels where accepted top-level messages
+                # must create a thread; overrides stale no_thread/auto_thread drift.
+                stc = discord_cfg.get("strict_thread_channels")
+                if stc is not None and not os.getenv("DISCORD_STRICT_THREAD_CHANNELS"):
+                    if isinstance(stc, list):
+                        stc = ",".join(str(v) for v in stc)
+                    os.environ["DISCORD_STRICT_THREAD_CHANNELS"] = str(stc)
                 # allow_mentions: granular control over what the bot can ping.
                 # Safe defaults (no @everyone/roles) are applied in the adapter;
                 # these YAML keys only override when set and let users opt back

@@ -3554,6 +3554,16 @@ class DiscordAdapter(BasePlatformAdapter):
             return bool(configured)
         return os.getenv("DISCORD_REQUIRE_MENTION", "true").lower() not in {"false", "0", "no", "off"}
 
+    @staticmethod
+    def _coerce_discord_channel_ids(raw: Any) -> set:
+        """Normalize Discord channel ID config from YAML scalar/list or CSV."""
+        if isinstance(raw, list):
+            return {str(part).strip() for part in raw if str(part).strip()}
+        s = str(raw).strip() if raw is not None else ""
+        if s:
+            return {part.strip() for part in s.split(",") if part.strip()}
+        return set()
+
     def _discord_free_response_channels(self) -> set:
         """Return Discord channel IDs where no bot mention is required.
 
@@ -3564,18 +3574,29 @@ class DiscordAdapter(BasePlatformAdapter):
         raw = self.config.extra.get("free_response_channels")
         if raw is None:
             raw = os.getenv("DISCORD_FREE_RESPONSE_CHANNELS", "")
-        if isinstance(raw, list):
-            return {str(part).strip() for part in raw if str(part).strip()}
         # Coerce non-list scalars (str/int/float) to str before splitting.
         # YAML parses a bare numeric value such as
         # `free_response_channels: 1491973769726791812` as int, which was
         # previously falling through the isinstance(str) branch and silently
         # returning an empty set.  str() here accepts whatever scalar the YAML
         # loader hands us without changing existing string/CSV semantics.
-        s = str(raw).strip() if raw is not None else ""
-        if s:
-            return {part.strip() for part in s.split(",") if part.strip()}
-        return set()
+        return self._coerce_discord_channel_ids(raw)
+
+    def _discord_strict_thread_channels(self) -> set:
+        """Return channel IDs that must use auto-created threads.
+
+        Strict-thread channels are a positive safety rail for department or
+        high-signal channels where loose channel replies are considered a bug.
+        They override stale ``DISCORD_NO_THREAD_CHANNELS`` entries and also
+        force threading when global auto-threading has been disabled.
+        """
+        env_raw = os.getenv("DISCORD_STRICT_THREAD_CHANNELS")
+        raw = (
+            env_raw
+            if env_raw and env_raw.strip()
+            else self.config.extra.get("strict_thread_channels")
+        )
+        return self._coerce_discord_channel_ids(raw)
 
     def _thread_parent_channel(self, channel: Any) -> Any:
         """Return the parent text channel when invoked from a thread."""
@@ -4151,6 +4172,7 @@ class DiscordAdapter(BasePlatformAdapter):
         #   discord.ignored_channels: Channel IDs where bot NEVER responds (even when mentioned)
         #   discord.allowed_channels: If set, bot ONLY responds in these channels (whitelist)
         #   discord.no_thread_channels: Channel IDs where bot responds directly without creating thread
+        #   discord.strict_thread_channels: Channel IDs where accepted top-level messages must thread
         #   discord.auto_thread: Auto-create threads for accepted top-level channel messages (default: true)
 
         thread_id = None
@@ -4224,10 +4246,13 @@ class DiscordAdapter(BasePlatformAdapter):
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels_raw = os.getenv("DISCORD_NO_THREAD_CHANNELS", "")
             no_thread_channels = {ch.strip() for ch in no_thread_channels_raw.split(",") if ch.strip()}
-            skip_thread = bool(channel_ids & no_thread_channels)
+            strict_thread_channels = self._discord_strict_thread_channels()
+            strict_thread = "*" in strict_thread_channels or bool(channel_ids & strict_thread_channels)
+            skip_thread = bool(channel_ids & no_thread_channels) and not strict_thread
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
+            should_thread = auto_thread or strict_thread
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
-            if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
+            if should_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
                 thread = await self._auto_create_thread(message)
                 if thread:
                     parent_channel_id = str(message.channel.id)
@@ -4235,6 +4260,13 @@ class DiscordAdapter(BasePlatformAdapter):
                     thread_id = str(thread.id)
                     auto_threaded_channel = thread
                     self._threads.mark(thread_id)
+                elif strict_thread:
+                    logger.error(
+                        "[%s] Strict-thread channel %s could not create a thread; dropping loose response",
+                        self.name,
+                        current_channel_id,
+                    )
+                    return
 
         # Determine message type
         msg_type = MessageType.TEXT

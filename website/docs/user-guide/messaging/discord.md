@@ -16,7 +16,7 @@ Before setup, here's the part most people want to know: how Hermes behaves once 
 |---------|----------|
 | **DMs** | Hermes responds to every message. No `@mention` needed. Each DM has its own session. |
 | **Server channels** | By default, Hermes only responds when you `@mention` it. If you post in a channel without mentioning it, Hermes ignores the message. |
-| **Free-response channels** | You can make specific channels mention-free with `DISCORD_FREE_RESPONSE_CHANNELS`, or disable mentions globally with `DISCORD_REQUIRE_MENTION=false`. If `DISCORD_AUTO_THREAD` is still enabled, top-level messages can still create threads unless the channel is also listed in `DISCORD_NO_THREAD_CHANNELS`. |
+| **Free-response channels** | You can make specific channels mention-free with `DISCORD_FREE_RESPONSE_CHANNELS`, or disable mentions globally with `DISCORD_REQUIRE_MENTION=false`. Top-level messages can still create threads when auto-threading is enabled. Use `DISCORD_NO_THREAD_CHANNELS` only for intentionally inline channels; `DISCORD_STRICT_THREAD_CHANNELS` wins when loose replies are a bug. |
 | **Threads** | Hermes replies in the same thread. Mention rules still apply unless that thread or its parent channel is configured as free-response. Threads stay isolated from the parent channel for session history. |
 | **Shared channels with multiple users** | By default, Hermes isolates session history per user inside the channel for safety and clarity. Two people talking in the same channel do not share one transcript unless you explicitly disable that. |
 | **Messages mentioning other users** | When `DISCORD_IGNORE_NO_MENTION` is `true` (the default), Hermes stays silent if a message @mentions other users but does **not** mention the bot. This prevents the bot from jumping into conversations directed at other people. Set to `false` if you want the bot to respond to all messages regardless of who is mentioned. This only applies in server channels, not DMs. |
@@ -280,6 +280,7 @@ Discord behavior is controlled through two files: **`~/.hermes/.env`** for crede
 | `DISCORD_FREE_RESPONSE_CHANNELS` | No | — | Comma-separated channel IDs where the bot responds without requiring an `@mention`, even when `DISCORD_REQUIRE_MENTION` is `true`. |
 | `DISCORD_IGNORE_NO_MENTION` | No | `true` | When `true`, the bot stays silent if a message `@mentions` other users but does **not** mention the bot. Prevents the bot from jumping into conversations directed at other people. Only applies in server channels, not DMs. |
 | `DISCORD_AUTO_THREAD` | No | `true` | When `true`, automatically creates a new thread for every `@mention` in a text channel, so each conversation is isolated (similar to Slack behavior). Messages already inside threads or DMs are unaffected. |
+| `DISCORD_STRICT_THREAD_CHANNELS` | No | — | Comma-separated channel IDs where accepted top-level messages must create a thread. Overrides stale no-thread entries and forces threading even if `DISCORD_AUTO_THREAD=false`. |
 | `DISCORD_ALLOW_BOTS` | No | `"none"` | Controls how the bot handles messages from other Discord bots. `"none"` — ignore all other bots. `"mentions"` — only accept bot messages that `@mention` Hermes. `"all"` — accept all bot messages. |
 | `DISCORD_REACTIONS` | No | `true` | When `true`, the bot adds emoji reactions to messages during processing (👀 when starting, ✅ on success, ❌ on error). Set to `false` to disable reactions entirely. |
 | `DISCORD_IGNORED_CHANNELS` | No | — | Comma-separated channel IDs where the bot **never** responds, even when `@mentioned`. Takes priority over all other channel settings. |
@@ -304,6 +305,7 @@ discord:
   require_mention: true           # Require @mention in server channels
   free_response_channels: ""      # Comma-separated channel IDs (or YAML list)
   auto_thread: true               # Auto-create threads for accepted top-level messages
+  strict_thread_channels: []      # Channel IDs that must thread; overrides no_thread
   reactions: true                 # Add emoji reactions during processing
   ignored_channels: []            # Channel IDs where bot never responds
   no_thread_channels: []          # Channel IDs where bot responds without threading
@@ -346,7 +348,7 @@ discord:
 
 If a thread's parent channel is in this list, the thread also becomes mention-free.
 
-Free-response controls mention admission only. If `discord.auto_thread` is true, a top-level message in a free-response text channel can still create a thread. Add the same channel ID to `discord.no_thread_channels` when you want direct inline replies.
+Free-response controls mention admission only. If `discord.auto_thread` is true, a top-level message in a free-response text channel can still create a thread. Add the same channel ID to `discord.no_thread_channels` only when you intentionally want direct inline replies. If a channel is also in `discord.strict_thread_channels`, the strict-thread rule wins and Hermes will thread.
 
 #### `discord.auto_thread`
 
@@ -354,7 +356,7 @@ Free-response controls mention admission only. If `discord.auto_thread` is true,
 
 When enabled, every accepted top-level message in a regular text channel automatically creates a new thread for the conversation. This keeps the main channel clean and gives each conversation its own isolated session history. Once a thread is created, subsequent messages in that thread don't require `@mention` — the bot knows it's already participating.
 
-Messages sent in existing threads or DMs are unaffected by this setting. Channels listed in `discord.no_thread_channels` bypass auto-threading and get inline replies instead.
+Messages sent in existing threads or DMs are unaffected by this setting. Channels listed in `discord.no_thread_channels` bypass auto-threading and get inline replies instead, unless they are also listed in `discord.strict_thread_channels`.
 
 #### `discord.reactions`
 
@@ -400,6 +402,24 @@ discord:
 ```
 
 Useful for channels dedicated to bot interaction where threads would add unnecessary noise.
+
+#### `discord.strict_thread_channels`
+
+**Type:** string or list — **Default:** `[]`
+
+Channel IDs where accepted top-level messages must create a thread. This is the deterministic guardrail for high-signal channels such as `#general` and department lanes where loose channel replies are considered a bug.
+
+```yaml
+discord:
+  strict_thread_channels:
+    - 1234567890  # Bot must create a thread here
+```
+
+Behavior:
+- Overrides stale `discord.no_thread_channels` / `DISCORD_NO_THREAD_CHANNELS` entries.
+- Forces threading even when global `discord.auto_thread` / `DISCORD_AUTO_THREAD` is disabled.
+- If thread creation fails, Hermes drops the turn rather than falling back to a loose channel response.
+- Existing threads, DMs, and Discord reply messages keep their existing behavior.
 
 #### `discord.channel_prompts`
 
@@ -480,6 +500,8 @@ discord:
     - "ENGINEERING_CHANNEL_ID"
   free_response_channels:
     - "ENGINEERING_CHANNEL_ID"
+  strict_thread_channels:
+    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
@@ -498,7 +520,7 @@ discord:
       focused tests, and report changed files plus residual risk.
 ```
 
-When `DISCORD_ALLOWED_CHANNELS` is set in `.env`, update that env var too. Do not add the engineering channel to `DISCORD_NO_THREAD_CHANNELS` unless you intentionally want loose inline channel messages instead of one thread-backed ticket per request. Env vars win over `config.yaml` defaults.
+When `DISCORD_ALLOWED_CHANNELS` is set in `.env`, update that env var too. Put trusted engineering, department, and `#general` channels in `DISCORD_STRICT_THREAD_CHANNELS`; do not add them to `DISCORD_NO_THREAD_CHANNELS`. Env vars win over `config.yaml` defaults, but strict-thread channels override no-thread drift inside the adapter.
 
 #### `group_sessions_per_user`
 

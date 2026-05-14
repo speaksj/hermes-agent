@@ -10,6 +10,11 @@ setup. The later `#dept-eng` engineering lane intentionally differs: it uses
 auto-created Discord threads plus `discord.channel_kanban_bindings` so each
 engineering request has a stable thread-backed kanban ticket.
 
+Superseded note: on 2026-05-14, `#dept-pr` reproduced the loose-reply problem.
+Hermes now treats `#general` and all trusted department lanes as strict-thread
+channels via `discord.strict_thread_channels`; this historical direct-channel
+setup should not be copied for new department lanes.
+
 ## What Changed
 
 - Confirmed the existing `dept-doug` channel and used it as the pattern.
@@ -24,9 +29,10 @@ engineering request has a stable thread-backed kanban ticket.
 - Added department-aware `channel_prompts` for each department channel.
 - Updated `/Users/chaseungjae/.hermes/.env` channel allowlists so Hermes intake
   did not reject department messages before processing.
-- Added the department channels to `DISCORD_NO_THREAD_CHANNELS` so normal
-  department messages get direct in-channel responses instead of hidden
-  auto-thread replies.
+- At the time, added the department channels to `DISCORD_NO_THREAD_CHANNELS`
+  so normal department messages got direct in-channel responses instead of
+  hidden auto-thread replies. This was later superseded by the strict-thread
+  contract above.
 - Restarted the `ai.hermes.gateway` launchd service after config/env changes.
 
 ## What We Learned
@@ -36,8 +42,9 @@ engineering request has a stable thread-backed kanban ticket.
   - Environment allowlists that can silently block messages earlier in the path.
 - The channel prompt injection works cleanly for department framing when mapped
   by Discord channel ID.
-- Department lanes are better as direct channels than per-message threads for
-  routine office-hours interactions.
+- At the time, routine department lanes were treated as direct channels rather
+  than per-message threads for office-hours interactions. This is no longer the
+  current guidance for trusted department channels.
 
 ## What We Did Not Change
 
@@ -65,3 +72,6 @@ engineering request has a stable thread-backed kanban ticket.
 - For engineering-style channels that require durable ticket sync, prefer
   thread-backed handling and `discord.channel_kanban_bindings` instead of
   adding the channel to `DISCORD_NO_THREAD_CHANNELS`.
+- For trusted department channels generally, prefer
+  `discord.strict_thread_channels` so stale no-thread drift cannot create loose
+  channel replies.

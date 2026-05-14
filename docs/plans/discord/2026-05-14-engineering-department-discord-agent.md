@@ -108,6 +108,8 @@ discord:
     - "ENGINEERING_CHANNEL_ID"
   free_response_channels:
     - "ENGINEERING_CHANNEL_ID"
+  strict_thread_channels:
+    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
@@ -129,8 +131,9 @@ discord:
 For Discord forum channels, bind the parent forum ID so posts inherit the skill.
 For a one-off thread override, bind the thread ID directly.
 Do not put engineering channels that need durable ticket tracking in
-`DISCORD_NO_THREAD_CHANNELS`; they need thread-backed replies so one request
-maps cleanly to one kanban ticket.
+`DISCORD_NO_THREAD_CHANNELS`; put them in `discord.strict_thread_channels` so
+they need thread-backed replies and one request maps cleanly to one kanban
+ticket even if no-thread or global auto-thread settings drift.
 
 ## Permission Model
 

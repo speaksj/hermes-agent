@@ -585,10 +585,11 @@ plus a narrow `discord.channel_prompts` entry instead of adding
 Discord-specific core logic. Engineering channels that need durable work
 tracking should also use `discord.channel_kanban_bindings` and should stay out
 of `DISCORD_NO_THREAD_CHANNELS` so top-level requests get thread-backed ticket
-mapping. Routine office-hours department channels may still use the no-thread
-runtime gate when direct in-channel replies are expected. The channel bindings
-are routing only; writes still flow through Hermes/Codex Gateway allowlists,
-sandbox policy, and approvals.
+mapping. Trusted department channels and `#general` should be listed in
+`discord.strict_thread_channels` / `DISCORD_STRICT_THREAD_CHANNELS`; use the
+no-thread runtime gate only for explicit utility channels where loose replies
+are intended. The channel bindings are routing only; writes still flow through
+Hermes/Codex Gateway allowlists, sandbox policy, and approvals.
 
 When reviewing skill PRs, check which directory they target — heavy-dep or
 niche skills belong in `optional-skills/`.

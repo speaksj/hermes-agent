@@ -11,11 +11,17 @@ was to make routine department office-hours messages work end-to-end in Discord
 without requiring an explicit bot mention and without hiding replies in
 auto-created per-message threads.
 
-Historical note: this direct-channel behavior remains accurate for the routine
-office-hours department lanes listed below. It is not the current contract for
-`#dept-eng`, which intentionally stays out of `DISCORD_NO_THREAD_CHANNELS` so
-Hermes can answer inside an auto-created parent thread and keep that thread in
-sync with one kanban ticket.
+Historical note: this direct-channel behavior was the intended short-term
+routine office-hours department-lane behavior at the time. It is not the current
+contract for `#dept-eng`, which intentionally stays out of
+`DISCORD_NO_THREAD_CHANNELS` so Hermes can answer inside an auto-created parent
+thread and keep that thread in sync with one kanban ticket.
+
+Superseded note: on 2026-05-14, `#dept-pr` showed that the direct-channel
+pattern was too easy to confuse with the desired threaded department contract.
+Hermes now treats `#general` and all trusted department lanes as strict-thread
+channels. `DISCORD_NO_THREAD_CHANNELS` should be reserved for explicit utility
+channels where loose replies are intentional.
 
 ## What Changed
 
@@ -54,13 +60,17 @@ sync with one kanban ticket.
 - After the env allowlist fix, Hermes began processing department messages, but
   `DISCORD_AUTO_THREAD=true` caused first responses to go into auto-created
   threads instead of the department channel.
-- `DISCORD_NO_THREAD_CHANNELS` is the right operational fit for routine
-  office-hours department lanes: direct channel responses keep casual context
-  visible and reduce hidden reply surfaces.
+- At the time, `DISCORD_NO_THREAD_CHANNELS` looked like the right operational
+  fit for routine office-hours department lanes because direct channel
+  responses kept casual context visible. That direct-channel contract has since
+  been superseded for trusted department channels.
 - Engineering-style channels with durable work tracking have a different
   contract: leave the channel out of `DISCORD_NO_THREAD_CHANNELS`, bind the
   parent channel through `discord.channel_kanban_bindings`, and let the gateway
   maintain one ticket per Discord thread.
+- After the strict-thread hardening, trusted department channels should also be
+  listed in `discord.strict_thread_channels` so stale no-thread settings cannot
+  force loose channel replies.
 - Restarting Hermes while a department request is active can send an interruption
   notice into the active chat:
 
@@ -80,7 +90,8 @@ Gateway shutting down - Your current task will be interrupted
   channel pattern.
 - Did not change the Discord bot token, user allowlist, or home channel.
 - Did not disable `DISCORD_AUTO_THREAD` globally; only department channels were
-  added to `DISCORD_NO_THREAD_CHANNELS`.
+  added to `DISCORD_NO_THREAD_CHANNELS` in that historical fix. Current trusted
+  department-channel handling uses `discord.strict_thread_channels` instead.
 - Did not repair GBrain/PGLite or Obsidian MCP keepalive issues.
 - Did not expose secret values from `/Users/chaseungjae/.hermes/.env` in this
   log.
@@ -151,14 +162,14 @@ response ready: platform=discord chat=1504246351356100768 time=5.1s api_calls=1 
 
 ## Follow-Up Ideas
 
-- Add a small no-agent health check that validates all department channel IDs are
-  present in both `discord.free_response_channels` and
-  `DISCORD_ALLOWED_CHANNELS`.
-- Add an optional direct-channel probe for each department lane that checks for:
+- Add a small no-agent health check that validates all trusted department
+  channel IDs are present in `discord.free_response_channels`,
+  `discord.strict_thread_channels`, and `DISCORD_ALLOWED_CHANNELS`.
+- Add an optional strict-thread probe for each department lane that checks for:
   - inbound log event
   - success reaction
-  - direct in-channel response
-  - no auto-thread creation
+  - auto-created thread
+  - no loose in-channel response
 - Add a separate engineering-lane probe that asserts top-level requests create
   a thread, inherit the parent channel skill/prompt, and sync to a kanban ticket.
 - Consider making Hermes warn at startup when `discord.free_response_channels`

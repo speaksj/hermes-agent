@@ -6,7 +6,9 @@ This directory contains Discord-specific gateway and department-lane plans.
   lane architecture and implementation notes.
 - `2026-05-14-dept-eng-discord-routing.md`: concrete `#dept-eng` routing,
   auto-threading, and kanban-ticket sync rollout.
+- `2026-05-14-strict-threaded-department-channels.md`: deterministic
+  strict-threading rule for `#general` and all department lanes.
 
-Routine department lanes may use direct in-channel replies via
-`DISCORD_NO_THREAD_CHANNELS`. Engineering lanes that need durable work tracking
-should stay thread-backed and use `discord.channel_kanban_bindings`.
+Trusted department lanes and `#general` should be thread-backed through
+`discord.strict_thread_channels`. Use `DISCORD_NO_THREAD_CHANNELS` only for
+explicit utility channels where loose in-channel replies are intentional.

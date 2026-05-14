@@ -137,6 +137,7 @@ def _set_department_env(monkeypatch, *, allowed=True, no_thread=False):
 
     monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", ",".join(allowed_channels))
     monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", DEPT_ENG_CHANNEL_ID if no_thread else "")
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", DEPT_ENG_CHANNEL_ID)
     monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "")
     monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
@@ -234,6 +235,8 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
                 "  allowed_channels:",
                 f"    - '{GENERAL_CHANNEL_ID}'",
                 f"    - '{DEPT_ENG_CHANNEL_ID}'",
+                "  strict_thread_channels:",
+                f"    - '{DEPT_ENG_CHANNEL_ID}'",
                 "  channel_skill_bindings:",
                 f"    - id: '{DEPT_ENG_CHANNEL_ID}'",
                 "      skills:",
@@ -258,6 +261,7 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
     monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "")
     monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", "")
     monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "")
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", "")
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "")
 
     config = load_gateway_config()
@@ -265,6 +269,7 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
 
     assert extra["require_mention"] is True
     assert extra["free_response_channels"] == [DEPT_ENG_CHANNEL_ID]
+    assert extra["strict_thread_channels"] == [DEPT_ENG_CHANNEL_ID]
     assert extra["channel_skill_bindings"] == [
         {"id": DEPT_ENG_CHANNEL_ID, "skills": ["engineering-department"]},
     ]
@@ -280,6 +285,7 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
     assert extra["channel_prompts"][DEPT_ENG_CHANNEL_ID].startswith("Department context: ENG")
     assert os.getenv("DISCORD_ALLOWED_CHANNELS") == f"{GENERAL_CHANNEL_ID},{DEPT_ENG_CHANNEL_ID}"
     assert os.getenv("DISCORD_NO_THREAD_CHANNELS") == ""
+    assert os.getenv("DISCORD_STRICT_THREAD_CHANNELS") == DEPT_ENG_CHANNEL_ID
 
 
 @pytest.mark.asyncio

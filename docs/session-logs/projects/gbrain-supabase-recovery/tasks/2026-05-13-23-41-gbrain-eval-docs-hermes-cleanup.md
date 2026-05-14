@@ -49,7 +49,9 @@ Hermes Agent repo:
   are reused directly and platform/actor strings are normalized once.
 - Updated `AGENTS.md`, session logs, internal docs, website Discord docs, and
   the `engineering-department` skill so they consistently distinguish:
-  - routine department lanes: direct replies can use `DISCORD_NO_THREAD_CHANNELS`
+  - utility channels: direct replies can use `DISCORD_NO_THREAD_CHANNELS`
+  - trusted department/general lanes: thread-backed replies via
+    `discord.strict_thread_channels`
   - engineering lanes: thread-backed replies plus `discord.channel_kanban_bindings`
 
 Runtime:

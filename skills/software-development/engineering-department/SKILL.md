@@ -52,6 +52,8 @@ discord:
     - "ENGINEERING_CHANNEL_ID"
   free_response_channels:
     - "ENGINEERING_CHANNEL_ID"
+  strict_thread_channels:
+    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
@@ -70,10 +72,11 @@ discord:
 ```
 
 If `DISCORD_ALLOWED_CHANNELS` is set in the runtime `.env`, add the same
-channel ID there too. Do not add the engineering channel to
-`DISCORD_NO_THREAD_CHANNELS` unless you intentionally want loose inline channel
-messages instead of one Discord thread per request. Env vars win over
-`config.yaml` defaults.
+channel ID there too. Put trusted engineering, department, and `#general`
+channels in `DISCORD_STRICT_THREAD_CHANNELS`; do not add them to
+`DISCORD_NO_THREAD_CHANNELS`. Strict-thread channels override stale no-thread
+or disabled-auto-thread drift and prevent loose inline responses when a request
+must stay under its parent thread.
 
 ## Quick Reference
 

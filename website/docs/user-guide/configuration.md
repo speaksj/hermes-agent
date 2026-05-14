@@ -1564,11 +1564,13 @@ discord:
   require_mention: true          # Require @mention to respond in server channels
   free_response_channels: ""     # Comma-separated channel IDs where bot responds without @mention
   auto_thread: true              # Auto-create threads on @mention in channels
+  strict_thread_channels: []     # Channel IDs where accepted top-level messages must thread
 ```
 
 - `require_mention` — when `true` (default), the bot only responds in server channels when mentioned with `@BotName`. DMs always work without mention.
 - `free_response_channels` — comma-separated list of channel IDs where the bot responds to every message without requiring a mention.
 - `auto_thread` — when `true` (default), mentions in channels automatically create a thread for the conversation, keeping channels clean (similar to Slack threading).
+- `strict_thread_channels` — channel IDs where accepted top-level messages must create a thread, even if no-thread or auto-thread settings drift. Use this for `#general` and department channels where loose replies are a bug.
 
 ## Security
 

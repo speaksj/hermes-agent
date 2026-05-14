@@ -1,4 +1,4 @@
-"""Tests for Discord ignored_channels and no_thread_channels config."""
+"""Tests for Discord channel response-surface controls."""
 
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -22,6 +22,7 @@ def _ensure_discord_mock():
     discord_mod.DMChannel = type("DMChannel", (), {})
     discord_mod.Thread = type("Thread", (), {})
     discord_mod.ForumChannel = type("ForumChannel", (), {})
+    discord_mod.MessageType = SimpleNamespace(default="default", reply="reply")
     discord_mod.ui = SimpleNamespace(View=object, button=lambda *a, **k: (lambda fn: fn), Button=object)
     discord_mod.ButtonStyle = SimpleNamespace(success=1, primary=2, secondary=2, danger=3, green=1, grey=2, blurple=2, red=3)
     discord_mod.Color = SimpleNamespace(orange=lambda: 1, green=lambda: 2, blue=lambda: 3, red=lambda: 4, purple=lambda: 5)
@@ -98,6 +99,7 @@ def make_message(*, channel, content: str, mentions=None):
         created_at=datetime.now(timezone.utc),
         channel=channel,
         author=author,
+        type=discord_platform.discord.MessageType.default,
     )
 
 
@@ -282,6 +284,106 @@ async def test_no_thread_with_auto_thread_disabled_is_noop(adapter, monkeypatch)
     adapter.handle_message.assert_awaited_once()
 
 
+# ── strict_thread_channels ───────────────────────────────────────────
+
+
+STRICT_THREAD_CHANNEL_IDS = [
+    "1504183414784528396",  # general
+    "1504226989131825415",  # dept-doug
+    "1504246246259425472",  # dept-speak-departure
+    "1504246351356100768",  # dept-keith
+    "1504247008372854947",  # dept-pr
+    "1504247337994682541",  # dept-real-estate
+    "1504247638688661627",  # dept-uplevel-speak
+    "1504325971132813312",  # dept-eng
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_id", STRICT_THREAD_CHANNEL_IDS)
+async def test_strict_thread_channels_override_no_thread_drift(adapter, monkeypatch, channel_id):
+    """Strict department/general channels must thread even if no_thread drifts."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", ",".join(STRICT_THREAD_CHANNEL_IDS))
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", ",".join(STRICT_THREAD_CHANNEL_IDS))
+    monkeypatch.delenv("DISCORD_IGNORED_CHANNELS", raising=False)
+    monkeypatch.delenv("DISCORD_FREE_RESPONSE_CHANNELS", raising=False)
+
+    fake_thread = FakeThread(channel_id=999, name="auto-thread")
+    adapter._auto_create_thread = AsyncMock(return_value=fake_thread)
+
+    message = make_message(channel=FakeTextChannel(channel_id=int(channel_id)), content="hello")
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "thread"
+    assert event.source.chat_id == "999"
+    assert event.source.parent_chat_id == channel_id
+
+
+@pytest.mark.asyncio
+async def test_strict_thread_channels_force_thread_when_global_auto_thread_disabled(adapter, monkeypatch):
+    """Strict-thread channels are a positive rule, not just no_thread negation."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "false")
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", "900")
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "")
+    monkeypatch.delenv("DISCORD_IGNORED_CHANNELS", raising=False)
+    monkeypatch.delenv("DISCORD_FREE_RESPONSE_CHANNELS", raising=False)
+
+    fake_thread = FakeThread(channel_id=999, name="auto-thread")
+    adapter._auto_create_thread = AsyncMock(return_value=fake_thread)
+
+    message = make_message(channel=FakeTextChannel(channel_id=900), content="hello")
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "thread"
+
+
+@pytest.mark.asyncio
+async def test_strict_thread_channels_fail_closed_when_thread_creation_fails(adapter, monkeypatch):
+    """Strict-thread channels must not fall back to loose channel responses."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", "900")
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "")
+    monkeypatch.delenv("DISCORD_IGNORED_CHANNELS", raising=False)
+    monkeypatch.delenv("DISCORD_FREE_RESPONSE_CHANNELS", raising=False)
+
+    adapter._auto_create_thread = AsyncMock(return_value=None)
+
+    message = make_message(channel=FakeTextChannel(channel_id=900), content="hello")
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_thread_channels_env_overrides_config_extra(adapter, monkeypatch):
+    """A non-empty env var wins over stale config.yaml strict-thread values."""
+    adapter.config.extra["strict_thread_channels"] = ["700"]
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
+    monkeypatch.setenv("DISCORD_AUTO_THREAD", "false")
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", "900")
+    monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "")
+
+    fake_thread = FakeThread(channel_id=999, name="auto-thread")
+    adapter._auto_create_thread = AsyncMock(return_value=fake_thread)
+
+    message = make_message(channel=FakeTextChannel(channel_id=900), content="hello")
+    await adapter._handle_message(message)
+
+    adapter._auto_create_thread.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once()
+
+
 # ── config.py bridging ───────────────────────────────────────────────
 
 
@@ -323,6 +425,26 @@ def test_config_bridges_no_thread_channels(monkeypatch, tmp_path):
 
     import os
     assert os.getenv("DISCORD_NO_THREAD_CHANNELS") == "333"
+
+
+def test_config_bridges_strict_thread_channels(monkeypatch, tmp_path):
+    """gateway/config.py bridges discord.strict_thread_channels to env and extra."""
+    import yaml
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({
+        "discord": {
+            "strict_thread_channels": ["444", "555"],
+        },
+    }))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("DISCORD_STRICT_THREAD_CHANNELS", "")
+
+    from gateway.config import Platform, load_gateway_config
+    config = load_gateway_config()
+
+    import os
+    assert os.getenv("DISCORD_STRICT_THREAD_CHANNELS") == "444,555"
+    assert config.platforms[Platform.DISCORD].extra["strict_thread_channels"] == ["444", "555"]
 
 
 def test_config_env_var_takes_precedence(monkeypatch, tmp_path):

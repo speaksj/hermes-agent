@@ -24,6 +24,11 @@ docs and skills consistent, relaunch Hermes Agent, and push the repository.
   removes it from `DISCORD_NO_THREAD_CHANNELS`, and keeps the
   `discord.channel_kanban_bindings` entry for `dept-eng`.
 
+Later note: `#dept-pr` reproduced the loose channel reply bug on 2026-05-14.
+The current contract is stricter than this log's original `#dept-eng` scope:
+`#general` and all trusted department lanes should be in
+`DISCORD_STRICT_THREAD_CHANNELS`, not `DISCORD_NO_THREAD_CHANNELS`.
+
 ## What We Learned
 
 - The remaining no-thread references are either generic Discord behavior,
@@ -50,6 +55,7 @@ Focused Discord/gateway regression suite:
 
 ```bash
 env -u DISCORD_ALLOWED_CHANNELS -u DISCORD_NO_THREAD_CHANNELS \
+  -u DISCORD_STRICT_THREAD_CHANNELS \
   scripts/run_tests.sh \
   tests/gateway/test_discord_engineering_channel.py \
   tests/gateway/test_discord_channel_skills.py \
