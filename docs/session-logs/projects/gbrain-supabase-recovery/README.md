@@ -15,6 +15,7 @@ embedding dimensions.
 
 ## Task Logs
 
+- [2026-05-13-23:41 - GBrain adversarial eval, docs cleanup, Hermes relaunch](tasks/2026-05-13-23-41-gbrain-eval-docs-hermes-cleanup.md)
 - [2026-05-13-18:42 - Supabase project discovery, pooler diagnosis, and GBrain recovery handoff](tasks/2026-05-13-18-42-gbrain-supabase-hermes-project-recovery.md)
 
 ## Current Backend
