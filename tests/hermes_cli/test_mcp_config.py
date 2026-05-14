@@ -410,6 +410,15 @@ class TestMcpAdd:
         out = capsys.readouterr().out
         assert "Unknown MCP preset" in out
 
+    def test_codex_gateway_preset_uses_existing_hermes_entrypoint(self):
+        """The gateway preset should not require a second console script to be installed."""
+        from hermes_cli.mcp_config import _MCP_PRESETS
+
+        preset = _MCP_PRESETS["codex-gateway"]
+
+        assert preset["command"] == "hermes"
+        assert preset["args"] == ["codex-gateway", "mcp"]
+
 
 # ---------------------------------------------------------------------------
 # Tests: cmd_mcp_test
@@ -599,4 +608,3 @@ class TestMcpLogin:
         cmd_mcp_login(_make_args(name="srv"))
         out = capsys.readouterr().out
         assert "no URL" in out or "not an OAuth" in out
-

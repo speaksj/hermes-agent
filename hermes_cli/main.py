@@ -10987,6 +10987,32 @@ Examples:
     mcp_parser.set_defaults(func=cmd_mcp)
 
     # =========================================================================
+    # codex-gateway command — local Hermes-to-Codex bridge
+    # =========================================================================
+    codex_gateway_parser = subparsers.add_parser(
+        "codex-gateway",
+        help="Manage the local Hermes Codex Gateway",
+        description=(
+            "Run the local, authenticated Hermes-to-Codex bridge. "
+            "Use 'hermes codex-gateway init' to create config, "
+            "'hermes codex-gateway mcp' for stdio MCP, or "
+            "'hermes codex-gateway serve' for the loopback HTTP API."
+        ),
+    )
+    codex_gateway_parser.add_argument(
+        "codex_gateway_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments passed through to hermes_cli.codex_gateway",
+    )
+
+    def cmd_codex_gateway(args):
+        from hermes_cli.codex_gateway import main as codex_gateway_main
+
+        raise SystemExit(codex_gateway_main(getattr(args, "codex_gateway_args", []) or []))
+
+    codex_gateway_parser.set_defaults(func=cmd_codex_gateway)
+
+    # =========================================================================
     # sessions command
     # =========================================================================
     sessions_parser = subparsers.add_parser(
