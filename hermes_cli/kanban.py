@@ -53,6 +53,12 @@ def _fmt_task_line(t: kb.Task) -> str:
     return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
 
 
+def _fmt_event_line(e: kb.Event) -> str:
+    pl = f" {e.payload}" if e.payload else ""
+    run_tag = f" [run {e.run_id}]" if e.run_id else ""
+    return f"[{_fmt_ts(e.created_at)}]{run_tag} {e.kind}{pl}"
+
+
 def _task_to_dict(t: kb.Task) -> dict[str, Any]:
     return {
         "id": t.id,
@@ -69,6 +75,13 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
         "started_at": t.started_at,
         "completed_at": t.completed_at,
         "result": t.result,
+        "claim_lock": t.claim_lock,
+        "claim_expires": t.claim_expires,
+        "worker_pid": t.worker_pid,
+        "last_heartbeat_at": t.last_heartbeat_at,
+        "current_run_id": t.current_run_id,
+        "consecutive_failures": t.consecutive_failures,
+        "last_failure_error": t.last_failure_error,
         "skills": list(t.skills) if t.skills else [],
         "max_retries": t.max_retries,
     }
@@ -1155,11 +1168,14 @@ def _cmd_show(args: argparse.Namespace) -> int:
         # ``result=``. Surfacing the latest summary here keeps ``show`` from
         # looking like a no-op when the worker actually did real work.
         latest_summary = kb.latest_summary(conn, args.task_id)
+        from hermes_cli import kanban_diagnostics as kd
+        diags = kd.compute_task_diagnostics(task, events, runs)
 
     if getattr(args, "json", False):
         payload = {
             "task": _task_to_dict(task),
             "latest_summary": latest_summary,
+            "diagnostics": [d.to_dict() for d in diags],
             "parents": parents,
             "children": children,
             "comments": [
@@ -1226,8 +1242,6 @@ def _cmd_show(args: argparse.Namespace) -> int:
     # Diagnostics section — surface active distress signals at the top
     # of show output so CLI users see them before scrolling through
     # comments / runs.
-    from hermes_cli import kanban_diagnostics as kd
-    diags = kd.compute_task_diagnostics(task, events, runs)
     if diags:
         sev_marker = {"warning": "⚠", "error": "!!", "critical": "!!!"}
         print(f"\n  Diagnostics ({len(diags)}):")
@@ -1279,9 +1293,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print()
         print(f"Events ({len(events)}):")
         for e in events[-20:]:
-            pl = f" {e.payload}" if e.payload else ""
-            run_tag = f" [run {e.run_id}]" if e.run_id else ""
-            print(f"  [{_fmt_ts(e.created_at)}]{run_tag} {e.kind}{pl}")
+            print(f"  {_fmt_event_line(e)}")
     if runs:
         print()
         print(f"Runs ({len(runs)}):")
@@ -1668,8 +1680,7 @@ def _cmd_tail(args: argparse.Namespace) -> int:
                 events = kb.list_events(conn, args.task_id)
             for e in events:
                 if e.id > last_id:
-                    pl = f" {e.payload}" if e.payload else ""
-                    print(f"[{_fmt_ts(e.created_at)}] {e.kind}{pl}", flush=True)
+                    print(_fmt_event_line(e), flush=True)
                     last_id = e.id
             time.sleep(max(0.1, args.interval))
     except KeyboardInterrupt:
@@ -1689,6 +1700,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(json.dumps({
             "reclaimed": res.reclaimed,
             "crashed": res.crashed,
+            "protocol_violations": res.protocol_violations,
             "timed_out": res.timed_out,
             "auto_blocked": res.auto_blocked,
             "promoted": res.promoted,
@@ -1704,6 +1716,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     print(f"Crashed:      {len(res.crashed)}")
     if res.crashed:
         print(f"  {', '.join(res.crashed)}")
+    print(f"Protocol:     {len(res.protocol_violations)}")
+    if res.protocol_violations:
+        print(f"  {', '.join(res.protocol_violations)}")
     print(f"Timed out:    {len(res.timed_out)}")
     if res.timed_out:
         print(f"  {', '.join(res.timed_out)}")

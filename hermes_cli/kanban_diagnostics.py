@@ -311,6 +311,78 @@ def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _rule_protocol_violation(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Worker exited cleanly without a lifecycle tool call.
+
+    This is distinct from a crash: the process returned rc=0, but the
+    task was still ``running`` because the worker answered conversationally
+    instead of calling ``kanban_complete`` or ``kanban_block``. The dispatcher
+    auto-blocks immediately because retrying the same prompt usually repeats
+    the same failure.
+    """
+    latest_clear = 0
+    hits: list[Any] = []
+    for ev in events:
+        kind = _event_kind(ev)
+        ts = _event_ts(ev)
+        if kind in {"completed", "edited", "unblocked"}:
+            latest_clear = max(latest_clear, ts)
+            hits = []
+            continue
+        if kind == "protocol_violation" and ts >= latest_clear:
+            hits.append(ev)
+    if not hits:
+        return []
+
+    last = hits[-1]
+    payload = _parse_payload(last)
+    task_id = _task_field(task, "id")
+    actions: list[DiagnosticAction] = [
+        DiagnosticAction(
+            kind="comment",
+            label="Add missing context or instructions",
+            suggested=True,
+        ),
+        DiagnosticAction(
+            kind="unblock",
+            label="Unblock after adding guidance",
+            payload={},
+        ),
+    ]
+    if task_id:
+        actions.append(DiagnosticAction(
+            kind="cli_hint",
+            label=f"Check logs: hermes kanban log {task_id}",
+            payload={"command": f"hermes kanban log {task_id}"},
+        ))
+    actions.extend(_generic_recovery_actions(
+        task, running=_task_field(task, "status") == "running",
+    ))
+    return [Diagnostic(
+        kind="protocol_violation",
+        severity="error",
+        title="Worker exited without completing or blocking",
+        detail=(
+            "The worker process exited successfully while the task was still "
+            "running. That usually means it returned a user-facing answer or "
+            "clarification request instead of using the Kanban lifecycle. Add "
+            "the missing context as a comment, then unblock or reassign the "
+            "task. Future workers must call kanban_block when human input is "
+            "needed, or kanban_complete when the work is done."
+        ),
+        actions=actions,
+        first_seen_at=_event_ts(hits[0]),
+        last_seen_at=_event_ts(last),
+        count=len(hits),
+        run_id=_task_field(last, "run_id", None),
+        data={
+            "pid": payload.get("pid"),
+            "exit_code": payload.get("exit_code"),
+            "claimer": payload.get("claimer"),
+        },
+    )]
+
+
 def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     """Task's unified ``consecutive_failures`` counter is climbing —
     something about this task+profile combo is broken and each retry
@@ -355,7 +427,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     most_recent_outcome = None
     for r in reversed(ordered_runs):
         oc = _task_field(r, "outcome")
-        if oc in {"spawn_failed", "timed_out", "crashed"}:
+        if oc in {"spawn_failed", "timed_out", "crashed", "protocol_violation"}:
             most_recent_outcome = oc
             break
 
@@ -373,7 +445,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
             label=f"Fix profile auth: hermes -p {assignee} auth",
             payload={"command": f"hermes -p {assignee} auth"},
         ))
-    elif most_recent_outcome in {"timed_out", "crashed"}:
+    elif most_recent_outcome in {"timed_out", "crashed", "protocol_violation"}:
         # Worker got off the ground but died. Logs are the right place
         # to diagnose; reclaim/reassign are the recovery levers.
         task_id = _task_field(task, "id")
@@ -395,6 +467,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
         "spawn_failed": "spawn",
         "timed_out": "timeout",
         "crashed": "crash",
+        "protocol_violation": "protocol violation",
     }.get(most_recent_outcome or "", "failure")
     if err_snippet:
         title = f"Agent {outcome_label} x{failures}: {err_snippet.splitlines()[0][:160]}"
@@ -696,6 +769,7 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
 _RULES: list[RuleFn] = [
     _rule_hallucinated_cards,
     _rule_prose_phantom_refs,
+    _rule_protocol_violation,
     _rule_repeated_failures,
     _rule_repeated_crashes,
     _rule_stuck_in_blocked,
@@ -708,6 +782,7 @@ _RULES: list[RuleFn] = [
 DIAGNOSTIC_KINDS = (
     "hallucinated_cards",
     "prose_phantom_refs",
+    "protocol_violation",
     "repeated_failures",
     "repeated_crashes",
     "stuck_in_blocked",

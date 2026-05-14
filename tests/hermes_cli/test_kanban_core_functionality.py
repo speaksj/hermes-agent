@@ -4125,6 +4125,16 @@ def test_detect_crashed_workers_protocol_violation_auto_blocks(kanban_home):
         assert "gave_up" in kinds, (
             f"breaker should trip, expected 'gave_up' event, got {kinds}"
         )
+        runs = kb.list_runs(conn, tid)
+        assert len(runs) == 1
+        assert runs[0].status == "protocol_violation"
+        assert runs[0].outcome == "protocol_violation"
+        assert runs[0].error and "protocol violation" in runs[0].error
+        proto = next(e for e in events if e.kind == "protocol_violation")
+        assert proto.run_id == runs[0].id
+        gave_up = next(e for e in events if e.kind == "gave_up")
+        assert gave_up.payload["trigger_outcome"] == "protocol_violation"
+        assert getattr(_kb.detect_crashed_workers, "_last_protocol_violations") == [tid]
     finally:
         conn.close()
 
@@ -4160,6 +4170,42 @@ def test_detect_crashed_workers_nonzero_exit_uses_default_limit(kanban_home):
         kinds = [e.kind for e in events]
         assert "crashed" in kinds
         assert "protocol_violation" not in kinds
+    finally:
+        conn.close()
+
+
+def test_repeated_nonzero_crashes_give_up_with_crash_runs(kanban_home):
+    """Real worker crashes stay distinct from protocol violations and trip
+    the breaker only after the normal retry limit."""
+    import hermes_cli.kanban_db as _kb
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="crash-loop", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        original_alive = _kb._pid_alive
+        _kb._pid_alive = lambda p: False
+        try:
+            for idx, pid in enumerate((999991, 999992), start=1):
+                claimed = kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock{idx}")
+                assert claimed is not None
+                kb._set_worker_pid(conn, tid, pid)
+                _kb._record_worker_exit(pid, 256)
+                assert kb.detect_crashed_workers(conn) == [tid]
+        finally:
+            _kb._pid_alive = original_alive
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.consecutive_failures == kb.DEFAULT_FAILURE_LIMIT
+        runs = kb.list_runs(conn, tid)
+        assert [r.outcome for r in runs] == ["crashed", "crashed"]
+        assert [r.status for r in runs] == ["crashed", "crashed"]
+        events = kb.list_events(conn, tid)
+        kinds = [e.kind for e in events]
+        assert kinds.count("crashed") == 2
+        assert "protocol_violation" not in kinds
+        gave_up = [e for e in events if e.kind == "gave_up"]
+        assert gave_up and gave_up[-1].payload["trigger_outcome"] == "crashed"
     finally:
         conn.close()
 

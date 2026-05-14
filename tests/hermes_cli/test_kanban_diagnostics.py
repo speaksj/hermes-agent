@@ -129,6 +129,55 @@ def test_prose_phantom_refs_clears_on_later_clean_edit():
     assert diags == []
 
 
+def test_protocol_violation_fires_with_recovery_guidance():
+    task = _task(
+        status="blocked",
+        consecutive_failures=1,
+        last_failure_error="worker exited cleanly without kanban_complete",
+    )
+    proto_event = _event(
+        "protocol_violation",
+        ts=200,
+        pid=12345,
+        exit_code=0,
+        claimer="host:worker",
+    )
+    proto_event["run_id"] = 7
+    events = [
+        _event("claimed", ts=100, run_id=7),
+        proto_event,
+        _event(
+            "gave_up",
+            ts=201,
+            trigger_outcome="protocol_violation",
+            error="worker exited cleanly without kanban_complete",
+        ),
+    ]
+
+    diags = kd.compute_task_diagnostics(task, events, [], now=300)
+    proto = [d for d in diags if d.kind == "protocol_violation"]
+    assert len(proto) == 1
+    d = proto[0]
+    assert d.severity == "error"
+    assert d.run_id == 7
+    assert d.data["pid"] == 12345
+    assert "kanban_complete" in d.detail
+    assert "kanban_block" in d.detail
+    actions = {a.kind: a for a in d.actions}
+    assert actions["comment"].suggested is True
+    assert "unblock" in actions
+    assert "reassign" in actions
+
+
+def test_protocol_violation_clears_after_unblock():
+    task = _task(status="ready")
+    events = [
+        _event("protocol_violation", ts=100, pid=123),
+        _event("unblocked", ts=200),
+    ]
+    assert kd.compute_task_diagnostics(task, events, [], now=300) == []
+
+
 def test_repeated_failures_fires_at_threshold_on_spawn():
     """A task with multiple spawn_failed runs gets a spawn-flavoured
     diagnostic (title mentions 'spawn', suggested action is ``doctor``).

@@ -119,6 +119,37 @@ def test_run_slash_json_output(kanban_home):
     assert payload["status"] == "ready"
 
 
+def test_run_slash_show_and_list_json_surface_protocol_violation(
+    kanban_home, monkeypatch,
+):
+    import hermes_cli.kanban_db as _kb
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="clarified conversationally", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999994
+        kb._set_worker_pid(conn, tid, fake_pid)
+        _kb._record_worker_exit(fake_pid, 0)
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        assert kb.detect_crashed_workers(conn) == [tid]
+
+    show = json.loads(kc.run_slash(f"show {tid} --json"))
+    assert show["task"]["status"] == "blocked"
+    assert show["task"]["current_run_id"] is None
+    assert "kanban_complete" in show["task"]["last_failure_error"]
+    assert show["runs"][0]["status"] == "protocol_violation"
+    assert show["runs"][0]["outcome"] == "protocol_violation"
+    assert any(e["kind"] == "protocol_violation" for e in show["events"])
+    assert any(d["kind"] == "protocol_violation" for d in show["diagnostics"])
+
+    blocked = json.loads(kc.run_slash("list --status blocked --json"))
+    row = next(t for t in blocked if t["id"] == tid)
+    assert row["current_run_id"] is None
+    assert row["consecutive_failures"] == 1
+    assert "kanban_block" in row["last_failure_error"]
+
+
 def test_run_slash_dispatch_dry_run_counts(kanban_home):
     kc.run_slash("create 'a' --assignee alice")
     kc.run_slash("create 'b' --assignee bob")

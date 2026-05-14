@@ -368,6 +368,75 @@ def test_complete_records_result(kanban_home):
     assert task.completed_at is not None
 
 
+def test_lifecycle_start_running_complete_status_sync(kanban_home):
+    """Claim -> complete keeps task, run, and event status in sync."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="sync complete", assignee="worker")
+        claimed = kb.claim_task(conn, t, claimer="host:complete")
+        assert claimed is not None
+        active = kb.get_task(conn, t)
+        run = kb.latest_run(conn, t)
+
+        assert active.status == "running"
+        assert active.current_run_id == run.id
+        assert run.status == "running"
+        assert run.outcome is None
+
+        assert kb.complete_task(
+            conn,
+            t,
+            summary="complete handoff",
+            metadata={"tests": "focused"},
+            expected_run_id=run.id,
+        )
+
+        task = kb.get_task(conn, t)
+        runs = kb.list_runs(conn, t)
+        events = kb.list_events(conn, t)
+
+    assert task.status == "done"
+    assert task.current_run_id is None
+    assert task.claim_lock is None
+    assert runs[-1].id == run.id
+    assert runs[-1].status == "done"
+    assert runs[-1].outcome == "completed"
+    assert runs[-1].summary == "complete handoff"
+    assert runs[-1].metadata == {"tests": "focused"}
+    completed = [e for e in events if e.kind == "completed"]
+    assert completed and completed[-1].run_id == run.id
+
+
+def test_lifecycle_start_running_block_status_sync(kanban_home):
+    """Claim -> block keeps task, run, and event status in sync."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="sync block", assignee="worker")
+        claimed = kb.claim_task(conn, t, claimer="host:block")
+        assert claimed is not None
+        run = kb.latest_run(conn, t)
+
+        assert kb.block_task(
+            conn,
+            t,
+            reason="need API choice",
+            expected_run_id=run.id,
+        )
+
+        task = kb.get_task(conn, t)
+        runs = kb.list_runs(conn, t)
+        events = kb.list_events(conn, t)
+
+    assert task.status == "blocked"
+    assert task.current_run_id is None
+    assert task.claim_lock is None
+    assert runs[-1].id == run.id
+    assert runs[-1].status == "blocked"
+    assert runs[-1].outcome == "blocked"
+    assert runs[-1].summary == "need API choice"
+    blocked = [e for e in events if e.kind == "blocked"]
+    assert blocked and blocked[-1].run_id == run.id
+    assert blocked[-1].payload == {"reason": "need API choice"}
+
+
 def test_block_then_unblock(kanban_home):
     with kb.connect() as conn:
         t = kb.create_task(conn, title="x", assignee="a")

@@ -1542,6 +1542,40 @@ def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     assert "t_ffff00001234" in row["diagnostics"][0]["data"]["phantom_ids"]
 
 
+def test_dashboard_surfaces_protocol_violation_diagnostic(
+    client, monkeypatch,
+):
+    import hermes_cli.kanban_db as _kb
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="needs lifecycle", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999993
+        kb._set_worker_pid(conn, tid, fake_pid)
+        _kb._record_worker_exit(fake_pid, 0)
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+        assert kb.detect_crashed_workers(conn) == [tid]
+    finally:
+        conn.close()
+
+    r = client.get("/api/plugins/kanban/board")
+    assert r.status_code == 200
+    data = r.json()
+    blocked = next(c for c in data["columns"] if c["name"] == "blocked")
+    task = next(t for t in blocked["tasks"] if t["id"] == tid)
+    assert task["warnings"]["kinds"]["protocol_violation"] == 1
+    assert task["diagnostics"][0]["kind"] == "protocol_violation"
+    assert "kanban_complete" in task["diagnostics"][0]["detail"]
+
+    r = client.get("/api/plugins/kanban/diagnostics")
+    assert r.status_code == 200
+    row = next(x for x in r.json()["diagnostics"] if x["task_id"] == tid)
+    assert row["task_status"] == "blocked"
+    assert row["diagnostics"][0]["kind"] == "protocol_violation"
+
+
 def test_diagnostics_endpoint_severity_filter(client):
     """Warning-severity filter excludes error-severity entries."""
     conn = kb.connect()

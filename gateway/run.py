@@ -3718,7 +3718,7 @@ class GatewayRunner:
         asyncio.create_task(self._session_expiry_watcher())
 
         # Start background kanban notifier — delivers `completed`, `blocked`,
-        # `spawn_auto_blocked`, and `crashed` events to gateway subscribers
+        # `gave_up`, `crashed`, and `timed_out` events to gateway subscribers
         # so human-in-the-loop workflows hear back without polling.
         asyncio.create_task(self._kanban_notifier_watcher())
 
@@ -4356,10 +4356,26 @@ class GatewayRunner:
                             err = ""
                             if ev.payload and ev.payload.get("error"):
                                 err = f"\n{str(ev.payload['error'])[:200]}"
-                            msg = (
-                                f"✖ {tag}Kanban {sub['task_id']} gave up "
-                                f"after repeated spawn failures{err}"
+                            trigger = (
+                                str(ev.payload.get("trigger_outcome") or "")
+                                if ev.payload else ""
                             )
+                            if trigger == "protocol_violation":
+                                msg = (
+                                    f"✖ {tag}Kanban {sub['task_id']} protocol "
+                                    f"violation: worker exited without "
+                                    f"kanban_complete/kanban_block{err}"
+                                )
+                            else:
+                                label = {
+                                    "spawn_failed": "spawn failures",
+                                    "crashed": "worker crashes",
+                                    "timed_out": "timeouts",
+                                }.get(trigger, "non-success attempts")
+                                msg = (
+                                    f"✖ {tag}Kanban {sub['task_id']} gave up "
+                                    f"after repeated {label}{err}"
+                                )
                         elif kind == "crashed":
                             msg = (
                                 f"✖ {tag}Kanban {sub['task_id']} worker crashed "
@@ -4693,11 +4709,17 @@ class GatewayRunner:
                         # happened, so an idle gateway stays silent.
                         logger.info(
                             "kanban dispatcher [%s]: spawned=%d reclaimed=%d "
-                            "crashed=%d timed_out=%d promoted=%d auto_blocked=%d",
+                            "crashed=%d protocol=%d timed_out=%d "
+                            "promoted=%d auto_blocked=%d",
                             slug,
                             len(res.spawned),
                             res.reclaimed,
                             len(res.crashed) if hasattr(res.crashed, "__len__") else 0,
+                            (
+                                len(res.protocol_violations)
+                                if hasattr(res.protocol_violations, "__len__")
+                                else 0
+                            ),
                             len(res.timed_out) if hasattr(res.timed_out, "__len__") else 0,
                             res.promoted,
                             len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,

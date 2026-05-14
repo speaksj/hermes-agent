@@ -234,3 +234,46 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
         f"deliveries (texts: {[d['text'] for d in adapter.sent]})"
     )
     assert "crashed" in adapter.sent[1]["text"].lower()
+
+
+def test_notifier_protocol_violation_gave_up_is_actionable(tmp_path, monkeypatch):
+    db_path = tmp_path / "protocol-violation.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="asked for repo", assignee="worker")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='blocked', consecutive_failures=1, "
+                "last_failure_error=? WHERE id=?",
+                (
+                    "worker exited cleanly without kanban_complete or kanban_block",
+                    tid,
+                ),
+            )
+            kb._append_event(
+                conn,
+                tid,
+                "gave_up",
+                {
+                    "trigger_outcome": "protocol_violation",
+                    "error": (
+                        "worker exited cleanly without kanban_complete or "
+                        "kanban_block"
+                    ),
+                },
+            )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0]["text"]
+    assert "protocol violation" in text.lower()
+    assert "kanban_complete/kanban_block" in text

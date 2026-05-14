@@ -844,7 +844,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     profile             TEXT,
     step_key            TEXT,
     status              TEXT NOT NULL,
-    -- status: running | done | blocked | crashed | timed_out | failed | released
+    -- status: running | done | blocked | crashed | protocol_violation |
+    --         timed_out | failed | released
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
@@ -853,8 +854,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
     started_at          INTEGER NOT NULL,
     ended_at            INTEGER,
     outcome             TEXT,
-    -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
-    --          gave_up | reclaimed | (null while still running)
+    -- outcome: completed | blocked | crashed | protocol_violation |
+    --          timed_out | spawn_failed | gave_up | reclaimed |
+    --          (null while still running)
     summary             TEXT,
     metadata            TEXT,
     error               TEXT
@@ -1728,11 +1730,11 @@ def _end_run(
     """Close the currently-active run for ``task_id`` and clear the pointer.
 
     ``outcome`` is the semantic result (completed / blocked / crashed /
-    timed_out / spawn_failed / gave_up / reclaimed). ``status`` is the
-    run-row status (usually just ``outcome``, but callers can pass it
-    explicitly). Returns the closed run_id or ``None`` if no active run
-    existed (e.g. a CLI user calling ``hermes kanban complete`` on a
-    task that was never claimed).
+    protocol_violation / timed_out / spawn_failed / gave_up / reclaimed).
+    ``status`` is the run-row status (usually just ``outcome``, but callers
+    can pass it explicitly). Returns the closed run_id or ``None`` if no
+    active run existed (e.g. a CLI user calling ``hermes kanban complete``
+    on a task that was never claimed).
     """
     now = int(time.time())
     row = conn.execute(
@@ -3033,6 +3035,8 @@ class DispatchResult:
     available) from "correctly idle" (nothing spawnable in the queue)."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
+    protocol_violations: list[str] = field(default_factory=list)
+    """Task ids whose workers exited 0 without a lifecycle transition."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by the spawn-failure circuit breaker."""
     timed_out: list[str] = field(default_factory=list)
@@ -3136,7 +3140,11 @@ def _pid_alive(pid: Optional[int]) -> bool:
     if not pid or pid <= 0:
         return False
     from gateway.status import _pid_exists
-    if not _pid_exists(int(pid)):
+    try:
+        exists = _pid_exists(int(pid))
+    except Exception:
+        return False
+    if not exists:
         return False
     # Still here → process exists. Check for zombie on platforms
     # where we have a cheap, deterministic process-state probe.
@@ -3412,7 +3420,8 @@ def set_max_runtime(
 def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
-    Appends a ``crashed`` event and drops the task back to ``ready``.
+    Appends a ``crashed`` event (or ``protocol_violation`` for rc=0
+    workers that skipped lifecycle tools) and drops the task back to ``ready``.
     Different from ``release_stale_claims``: this checks liveness
     immediately rather than waiting for the claim TTL.
 
@@ -3429,6 +3438,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     returning 0 without a terminal transition just loops forever.
     """
     crashed: list[str] = []
+    protocol_violation_ids: list[str] = []
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
@@ -3471,6 +3481,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     "claimer": row["claim_lock"],
                     "exit_code": code,
                 }
+                run_outcome = "protocol_violation"
             else:
                 protocol_violation = False
                 if kind == "nonzero_exit":
@@ -3484,6 +3495,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 if code is not None and kind != "unknown":
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
+                run_outcome = "crashed"
 
             cur = conn.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
@@ -3494,7 +3506,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             if cur.rowcount == 1:
                 run_id = _end_run(
                     conn, row["id"],
-                    outcome="crashed", status="crashed",
+                    outcome=run_outcome, status=run_outcome,
                     error=error_text,
                     metadata=dict(event_payload),
                 )
@@ -3504,6 +3516,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     run_id=run_id,
                 )
                 crashed.append(row["id"])
+                if protocol_violation:
+                    protocol_violation_ids.append(row["id"])
                 crash_details.append(
                     (row["id"], pid, row["claim_lock"],
                      protocol_violation, error_text)
@@ -3523,7 +3537,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
         tripped = _record_task_failure(
             conn, tid,
             error=error_text,
-            outcome="crashed",
+            outcome=("protocol_violation" if protocol_violation else "crashed"),
             failure_limit=(1 if protocol_violation else None),
             release_claim=False,
             end_run=False,
@@ -3536,6 +3550,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # and tests that destructure the result; ``dispatch_once`` reads this
     # side-channel attribute to populate ``DispatchResult.auto_blocked``.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
+    detect_crashed_workers._last_protocol_violations = protocol_violation_ids  # type: ignore[attr-defined]
     return crashed
 
 
@@ -3550,8 +3565,8 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
 ) -> bool:
-    """Record a non-success outcome (spawn_failed / crashed / timed_out)
-    and maybe trip the circuit breaker.
+    """Record a non-success outcome (spawn_failed / crashed /
+    protocol_violation / timed_out) and maybe trip the circuit breaker.
 
     Unified replacement for the old spawn-only ``_record_spawn_failure``.
     Every path that ends a task with a non-success outcome funnels
@@ -3859,6 +3874,9 @@ def dispatch_once(
     result = DispatchResult()
     result.reclaimed = release_stale_claims(conn)
     result.crashed = detect_crashed_workers(conn)
+    result.protocol_violations = list(getattr(
+        detect_crashed_workers, "_last_protocol_violations", []
+    ))
     # detect_crashed_workers stashes protocol-violation auto-blocks on
     # itself so the public list-return stays stable. Pull them into the
     # DispatchResult here so telemetry / tests see the trip.
