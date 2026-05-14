@@ -1394,6 +1394,21 @@ DEFAULT_CONFIG = {
         # same task/profile (spawn_failed, timed_out, or crashed). Reassignment
         # resets the streak for the new profile.
         "failure_limit": 2,
+        # Best-effort Kanban -> gbrain page reflection. Disabled by default
+        # so fresh installs and tests do not require a gbrain CLI or database.
+        # When enabled, Kanban write transactions commit first, then the
+        # reflector upserts deterministic gbrain pages such as
+        # kanban/tasks/<task_id>. Reflection failures are logged and never
+        # roll back Kanban state.
+        "gbrain_reflection": {
+            "enabled": False,
+            "gbrain_bin": "gbrain",
+            "timeout_seconds": 5,
+            "max_events": 20,
+            "max_comments": 20,
+            "max_runs": 8,
+            "reflect_board_page": True,
+        },
     },
 
     # execute_code settings — controls the tool used for programmatic tool calls.

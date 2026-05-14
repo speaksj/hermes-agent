@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -84,6 +85,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from toolsets import get_toolset_names
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -898,6 +901,7 @@ CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_
 # ---------------------------------------------------------------------------
 
 _INITIALIZED_PATHS: set[str] = set()
+_REFLECTION_PENDING_BY_CONN: dict[int, set[str]] = {}
 
 
 def connect(
@@ -1188,14 +1192,106 @@ def write_txn(conn: sqlite3.Connection):
     task + recording an event, etc.).  A claim CAS inside this context is
     atomic -- at most one concurrent writer can succeed.
     """
+    pending_key = id(conn)
+    _REFLECTION_PENDING_BY_CONN[pending_key] = set()
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
     except Exception:
+        _REFLECTION_PENDING_BY_CONN.pop(pending_key, None)
         conn.execute("ROLLBACK")
         raise
     else:
         conn.execute("COMMIT")
+        pending_task_ids = _REFLECTION_PENDING_BY_CONN.pop(pending_key, set())
+        _flush_pending_gbrain_reflections(conn, pending_task_ids)
+
+
+def _mark_pending_gbrain_reflection(
+    conn: sqlite3.Connection,
+    task_id: str,
+    payload: Optional[dict] = None,
+) -> None:
+    """Track task pages whose gbrain mirrors should be refreshed after COMMIT."""
+
+    if not conn.in_transaction:
+        return
+    pending = _REFLECTION_PENDING_BY_CONN.setdefault(id(conn), set())
+    if task_id:
+        pending.add(str(task_id))
+    if isinstance(payload, dict):
+        for parent_id in payload.get("parents") or ():
+            if parent_id:
+                pending.add(str(parent_id))
+        parent_id = payload.get("parent")
+        if parent_id:
+            pending.add(str(parent_id))
+
+
+def _flush_pending_gbrain_reflections(
+    conn: sqlite3.Connection,
+    task_ids: Iterable[str],
+) -> None:
+    """Best-effort post-commit reflection; never raises to Kanban callers."""
+
+    task_ids = sorted({str(tid) for tid in task_ids if tid})
+    if not task_ids:
+        return
+    try:
+        from hermes_cli import kanban_gbrain_reflection as reflection
+    except Exception as exc:
+        logger.warning(
+            "kanban gbrain reflection unavailable: %s",
+            exc,
+            exc_info=True,
+        )
+        return
+
+    board = _board_slug_for_connection(conn)
+    source_db_path = _source_db_path_for_connection(conn)
+    for task_id in task_ids:
+        reflection.reflect_task_best_effort(
+            conn,
+            task_id,
+            board=board,
+            source_db_path=source_db_path,
+        )
+
+
+def _source_db_path_for_connection(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row["name"] == "main" and row["file"]:
+                return str(Path(row["file"]).expanduser())
+    except Exception:
+        return None
+    return None
+
+
+def _board_slug_for_connection(conn: sqlite3.Connection) -> str:
+    env = os.environ.get("HERMES_KANBAN_BOARD", "").strip()
+    if env:
+        try:
+            normed = _normalize_board_slug(env)
+            if normed:
+                return normed
+        except ValueError:
+            pass
+    source = _source_db_path_for_connection(conn)
+    if source:
+        try:
+            db_path = Path(source).resolve()
+            if db_path == kanban_db_path(board=DEFAULT_BOARD).resolve():
+                return DEFAULT_BOARD
+            root = boards_root().resolve()
+            parent = db_path.parent
+            if db_path.name == "kanban.db" and parent.parent == root:
+                normed = _normalize_board_slug(parent.name)
+                if normed:
+                    return normed
+        except Exception:
+            pass
+    return get_current_board()
 
 
 # ---------------------------------------------------------------------------
@@ -1715,6 +1811,7 @@ def _append_event(
         "VALUES (?, ?, ?, ?, ?)",
         (task_id, run_id, kind, pl, now),
     )
+    _mark_pending_gbrain_reflection(conn, task_id, payload)
 
 
 def _end_run(
