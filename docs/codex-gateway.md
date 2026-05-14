@@ -11,13 +11,15 @@ Discord or other Hermes gateway
   -> Hermes AIAgent tool loop
   -> MCP server: codex-gateway
   -> hermes_cli.codex_gateway.TaskRunner
-  -> codex exec --json
+  -> codex app-server child over stdio JSON-RPC, or codex exec fallback
   -> SQLite task state, JSONL audit/events, task artifacts
 ```
 
-The bridge currently uses `codex exec --json` as the execution backend and
-generates the Codex app-server JSON schema during `probe` for protocol tracking.
-It deliberately does not expose the Codex app-server directly.
+The bridge now supports the native first-party Codex app-server runtime as the
+primary backend for write-capable gateway tasks. The raw app-server is never
+bound to the network; it is a private child process owned by the gateway and
+driven over stdio JSON-RPC. `codex exec --json` remains the strict read-only
+backend and fallback path.
 
 ## Current Status
 
@@ -28,19 +30,25 @@ Hermes repo and the local engineering workspace.
 Implemented in this slice:
 
 - Codex task start/status/events/list/cancel over MCP.
-- Read-only and workspace-write modes through `codex exec --json`.
+- Native `codex app-server` backend for workspace-write tasks.
+- Strict read-only mode through `codex exec --json`, because app-server stable
+  `thread/start` does not yet enforce a per-task permission profile and can
+  inherit a write-capable `~/.codex/config.toml`.
+- Degraded fallback from app-server startup/turn failures to `codex exec`.
 - Workspace allowlist, dirty-worktree guard, sandbox/approval policy checks.
 - SQLite task state, JSONL audit/events, and per-task artifacts.
+- Durable app-server approval rows with CLI/MCP/HTTP approval list/respond
+  surfaces.
 - Transport-owned task visibility for MCP and HTTP callers.
 - PID `create_time` verification for restart reconciliation and persisted
   cancellation.
 
 Not implemented in this slice:
 
-- Full `codex app-server` WebSocket backend.
 - Computer Use mode.
 - Remote Tailscale/JWT deployment runbook.
-- Approval list/respond tools.
+- Generic third-party MCP/plugin elicitation response bridge. Non-Hermes
+  elicitation remains unsupported until it can be surfaced safely.
 
 ## Safety Invariants
 
@@ -48,6 +56,10 @@ Not implemented in this slice:
   `~/.hermes-codex-gateway/config.yaml`.
 - `danger-full-access` sandbox mode is refused by policy.
 - `approval_policy=never` is refused by policy.
+- Gateway read-only tasks use `codex exec -s read-only` by default. Native
+  app-server read-only is disabled unless a controlled test config explicitly
+  opts in, because Codex app-server currently derives permissions from Codex
+  config rather than a stable per-task gateway profile.
 - Tasks run with `stdin=subprocess.DEVNULL` so MCP stdio frames cannot be
   consumed by `codex exec`.
 - Subprocesses are launched with an argument array, never through a shell.
@@ -60,6 +72,8 @@ Not implemented in this slice:
   local administrative inspection surface.
 - Restart recovery and persisted cancellation verify PID plus process
   `create_time` before treating a process as the original Codex child.
+- App-server cancellation requests interrupt and close the gateway-owned
+  session and preserve `cancelled` as terminal state.
 
 ## Local Commands
 
@@ -69,6 +83,9 @@ hermes codex-gateway health
 hermes codex-gateway capabilities
 hermes codex-gateway probe
 hermes codex-gateway task start --workspace /Users/chaseungjae/.hermes/hermes-agent --mode read_only --wait "Read pyproject.toml and answer with only the project name and version."
+hermes codex-gateway task start --workspace /Users/chaseungjae/vibed-projects/my-app --mode workspace_write --wait "Inspect the repo, make the next safe engineering change, run tests, and summarize."
+hermes codex-gateway approval list
+hermes codex-gateway approval respond <approval-id> approve
 ```
 
 ## Engineering Workspace
@@ -129,6 +146,8 @@ hermes mcp add codex-gateway --preset codex-gateway
 - `codex_task_events`
 - `codex_task_list`
 - `codex_task_cancel`
+- `codex_approval_list`
+- `codex_approval_respond`
 
 ## State
 
@@ -144,15 +163,36 @@ hermes mcp add codex-gateway --preset codex-gateway
 Targeted tests:
 
 ```bash
-venv/bin/python -m pytest tests/hermes_cli/test_codex_gateway.py tests/hermes_cli/test_mcp_config.py::TestMcpAdd::test_add_stdio_server -q
+venv/bin/python -m pytest -o addopts='' \
+  tests/hermes_cli/test_codex_gateway.py \
+  tests/hermes_cli/test_codex_gateway_app_server.py \
+  tests/agent/transports/test_codex_app_server_runtime.py \
+  tests/agent/transports/test_codex_app_server_session.py \
+  tests/agent/transports/test_codex_event_projector.py \
+  tests/run_agent/test_codex_app_server_integration.py \
+  -q
 ```
 
-Coverage for the gateway module:
+Coverage for the gateway/app-server target:
 
 ```bash
-venv/bin/python -m coverage run --source=hermes_cli -m pytest tests/hermes_cli/test_codex_gateway.py -q -n0
-venv/bin/python -m coverage report -m hermes_cli/codex_gateway.py
+venv/bin/python -m coverage erase
+venv/bin/python -m coverage run --branch -m pytest -o addopts='' \
+  tests/hermes_cli/test_codex_gateway.py \
+  tests/hermes_cli/test_codex_gateway_app_server.py \
+  tests/agent/transports/test_codex_app_server_session.py \
+  tests/agent/transports/test_codex_event_projector.py \
+  tests/agent/transports/test_codex_app_server_runtime.py \
+  tests/run_agent/test_codex_app_server_integration.py \
+  -q
+venv/bin/python -m coverage report -m \
+  hermes_cli/codex_gateway.py \
+  agent/transports/codex_app_server.py \
+  agent/transports/codex_app_server_session.py \
+  agent/transports/codex_event_projector.py
 ```
+
+Latest targeted result: `149 passed`; total targeted coverage `82%`.
 
 Live smoke:
 

@@ -241,3 +241,205 @@ class TestSpawnEnvIsolation:
         assert captured["env"].get("CODEX_HOME") == "/tmp/profile/codex"
         # And HOME still passes through unchanged
         assert captured["env"].get("HOME") == "/users/alice"
+
+
+class TestCodexAppServerClientWireHelpers:
+    def _client(self):
+        from agent.transports import codex_app_server as cas
+
+        client = cas.CodexAppServerClient.__new__(cas.CodexAppServerClient)
+        client._codex_bin = "codex"
+        client._next_id = 1
+        client._pending = {}
+        client._pending_lock = cas.threading.Lock()
+        client._notifications = cas.queue.Queue()
+        client._server_requests = cas.queue.Queue()
+        client._stderr_lines = []
+        client._stderr_lock = cas.threading.Lock()
+        client._closed = False
+        client._initialized = False
+        return client
+
+    def test_request_notify_respond_and_error_response_write_jsonl(self):
+        client = self._client()
+        sent = []
+
+        def send(obj):
+            sent.append(obj)
+            if obj.get("method") == "initialize":
+                client._dispatch({"id": obj["id"], "result": {"userAgent": "fake"}})
+
+        client._send = send
+
+        result = client.initialize(client_name="test", client_version="1.0")
+        client.respond("srv-1", {"decision": "accept"})
+        client.respond_error("srv-2", -32601, "nope", data={"x": 1})
+
+        assert result == {"userAgent": "fake"}
+        assert client._initialized is True
+        assert sent[0]["method"] == "initialize"
+        assert sent[1]["method"] == "initialized"
+        assert sent[2] == {"id": "srv-1", "result": {"decision": "accept"}}
+        assert sent[3]["error"]["data"] == {"x": 1}
+
+    def test_initialize_rejects_second_handshake(self):
+        client = self._client()
+        client._initialized = True
+
+        try:
+            client.initialize()
+        except RuntimeError as exc:
+            assert "already initialized" in str(exc)
+        else:
+            raise AssertionError("expected already initialized failure")
+
+    def test_request_raises_json_rpc_error_and_timeout_cleans_pending(self):
+        from agent.transports import codex_app_server as cas
+
+        client = self._client()
+
+        def send_error(obj):
+            client._dispatch(
+                {
+                    "id": obj["id"],
+                    "error": {"code": 7, "message": "bad", "data": {"detail": True}},
+                }
+            )
+
+        client._send = send_error
+        try:
+            client.request("turn/start", timeout=0.1)
+        except cas.CodexAppServerError as exc:
+            assert exc.code == 7
+            assert exc.data == {"detail": True}
+            assert "bad" in str(exc)
+        else:
+            raise AssertionError("expected CodexAppServerError")
+
+        client._send = lambda obj: None
+        try:
+            client.request("never/replies", timeout=0.01)
+        except TimeoutError as exc:
+            assert "never/replies" in str(exc)
+        else:
+            raise AssertionError("expected timeout")
+        assert client._pending == {}
+
+    def test_dispatch_routes_notifications_server_requests_and_unknown_replies(self):
+        client = self._client()
+
+        client._dispatch({"method": "turn/completed", "params": {"ok": True}})
+        client._dispatch({"id": "srv", "method": "item/commandExecution/requestApproval"})
+        client._dispatch({"id": 99, "result": {"ignored": True}})
+
+        assert client.take_notification()["method"] == "turn/completed"
+        assert client.take_server_request()["method"].endswith("requestApproval")
+        assert client.take_notification(timeout=0.01) is None
+        assert client.take_server_request(timeout=0.01) is None
+
+    def test_send_validates_closed_stdin_and_broken_pipe(self):
+        client = self._client()
+
+        class Stdin:
+            closed = False
+
+            def __init__(self):
+                self.writes = []
+
+            def write(self, data):
+                self.writes.append(data)
+
+            def flush(self):
+                pass
+
+        class Proc:
+            stdin = Stdin()
+
+        client._proc = Proc()
+        client._send({"method": "ping"})
+        assert client._proc.stdin.writes[0].endswith(b"\n")
+
+        client._closed = True
+        try:
+            client._send({"method": "ping"})
+        except RuntimeError as exc:
+            assert "closed" in str(exc)
+        else:
+            raise AssertionError("expected closed client failure")
+
+        client._closed = False
+        client._proc.stdin = None
+        try:
+            client._send({"method": "ping"})
+        except RuntimeError as exc:
+            assert "stdin not available" in str(exc)
+        else:
+            raise AssertionError("expected missing stdin failure")
+
+        class BrokenStdin(Stdin):
+            def write(self, data):
+                raise BrokenPipeError("gone")
+
+        client._proc.stdin = BrokenStdin()
+        try:
+            client._send({"method": "ping"})
+        except RuntimeError as exc:
+            assert "stdin closed unexpectedly" in str(exc)
+        else:
+            raise AssertionError("expected broken pipe failure")
+
+    def test_close_terminates_and_escalates_to_kill(self):
+        import subprocess
+
+        client = self._client()
+
+        class Stdin:
+            closed = False
+
+            def __init__(self):
+                self.closed_now = False
+
+            def close(self):
+                self.closed = True
+
+        class Proc:
+            def __init__(self):
+                self.stdin = Stdin()
+                self.terminated = False
+                self.killed = False
+                self.waits = 0
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired("codex", timeout)
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        proc = Proc()
+        client._proc = proc
+
+        client.close(timeout=0.01)
+        client.close(timeout=0.01)
+
+        assert proc.stdin.closed is True
+        assert proc.terminated is True
+        assert proc.killed is True
+
+    def test_stderr_tail_and_is_alive(self):
+        client = self._client()
+        client._stderr_lines = ["a", "b", "c"]
+
+        class Proc:
+            def poll(self):
+                return None
+
+        client._proc = Proc()
+
+        assert client.stderr_tail(2) == ["b", "c"]
+        assert client.is_alive() is True

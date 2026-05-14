@@ -18,6 +18,7 @@ def _config(tmp_path: Path, **overrides):
             "codex": {
                 "bin": "/usr/bin/codex",
                 "home": str(tmp_path / "codex-home"),
+                "backend": cg.BACKEND_EXEC,
                 "timeout_seconds": 5,
             },
             "policy": {
@@ -731,6 +732,8 @@ class TestConfigAndCommands:
             "codex_task_events",
             "codex_task_list",
             "codex_task_cancel",
+            "codex_approval_list",
+            "codex_approval_respond",
         }.issubset(set(server._tool_manager._tools))
 
     def test_main_health_outputs_json(self, tmp_path, capsys, monkeypatch):

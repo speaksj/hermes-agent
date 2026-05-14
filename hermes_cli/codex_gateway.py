@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 try:
@@ -58,7 +58,12 @@ MCP_OWNER_ID = "mcp:stdio"
 READ_ONLY = "read_only"
 WORKSPACE_WRITE = "workspace_write"
 SUPPORTED_MODES = {READ_ONLY, WORKSPACE_WRITE}
+BACKEND_APP_SERVER = "codex_app_server"
+BACKEND_EXEC = "codex_exec"
+BACKEND_AUTO = "auto"
+SUPPORTED_BACKENDS = {BACKEND_APP_SERVER, BACKEND_EXEC, BACKEND_AUTO}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "denied", "degraded"}
+ACTIVE_STATUSES = {"queued", "preflight", "running", "waiting_approval", "waiting_input"}
 
 _SECRET_SUFFIXES = (
     "_API_KEY",
@@ -207,8 +212,12 @@ def _default_config(home: Optional[Path] = None) -> dict[str, Any]:
         "codex": {
             "bin": shutil.which("codex") or "codex",
             "home": str(Path.home() / ".codex"),
+            "backend": BACKEND_APP_SERVER,
+            "fallback_backend": BACKEND_EXEC,
+            "allow_app_server_read_only": False,
             "default_model": None,
             "timeout_seconds": 1800,
+            "approval_timeout_seconds": 60,
             "max_prompt_chars": 20000,
             "default_approval_policy": "on-request",
             "read_only_sandbox": "read-only",
@@ -256,8 +265,33 @@ class GatewayConfig:
         return Path(str(raw)).expanduser() if raw else None
 
     @property
+    def backend(self) -> str:
+        backend = str(self.raw["codex"].get("backend") or BACKEND_APP_SERVER)
+        if backend not in SUPPORTED_BACKENDS:
+            raise ValueError(f"Unsupported codex.backend: {backend}")
+        return backend
+
+    @property
+    def fallback_backend(self) -> Optional[str]:
+        raw = self.raw["codex"].get("fallback_backend")
+        if raw in (None, "", False):
+            return None
+        backend = str(raw)
+        if backend not in {BACKEND_EXEC}:
+            raise ValueError(f"Unsupported codex.fallback_backend: {backend}")
+        return backend
+
+    @property
+    def allow_app_server_read_only(self) -> bool:
+        return bool(self.raw["codex"].get("allow_app_server_read_only", False))
+
+    @property
     def timeout_seconds(self) -> int:
         return max(1, int(self.raw["codex"].get("timeout_seconds") or 1800))
+
+    @property
+    def approval_timeout_seconds(self) -> float:
+        return max(0.05, float(self.raw["codex"].get("approval_timeout_seconds") or 60))
 
     @property
     def max_prompt_chars(self) -> int:
@@ -508,6 +542,8 @@ class GatewayStore:
                     completed_at REAL,
                     process_pid INTEGER,
                     process_create_time REAL,
+                    codex_thread_id TEXT,
+                    codex_turn_id TEXT,
                     result_json TEXT,
                     error TEXT
                 );
@@ -545,6 +581,10 @@ class GatewayStore:
             conn.execute("ALTER TABLE tasks ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
         if "process_create_time" not in columns:
             conn.execute("ALTER TABLE tasks ADD COLUMN process_create_time REAL")
+        if "codex_thread_id" not in columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN codex_thread_id TEXT")
+        if "codex_turn_id" not in columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN codex_turn_id TEXT")
 
     def create_task(
         self,
@@ -586,6 +626,8 @@ class GatewayStore:
             "completed_at": None,
             "process_pid": None,
             "process_create_time": None,
+            "codex_thread_id": None,
+            "codex_turn_id": None,
             "result_json": None,
             "error": None,
         }
@@ -593,8 +635,10 @@ class GatewayStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 if max_active is not None:
+                    placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
                     active = conn.execute(
-                        "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued', 'running')"
+                        f"SELECT COUNT(*) AS n FROM tasks WHERE status IN ({placeholders})",
+                        tuple(ACTIVE_STATUSES),
                     ).fetchone()
                     if int(active["n"] if active else 0) >= max_active:
                         raise RuntimeError(f"max_concurrent_tasks={max_active} reached")
@@ -604,12 +648,14 @@ class GatewayStore:
                         id, status, mode, workspace, prompt_hash, prompt_preview,
                         backend, model, sandbox, approval_policy, owner_id, caller,
                         created_at, started_at, completed_at, process_pid,
-                        process_create_time, result_json, error
+                        process_create_time, codex_thread_id, codex_turn_id,
+                        result_json, error
                     ) VALUES (
                         :id, :status, :mode, :workspace, :prompt_hash, :prompt_preview,
                         :backend, :model, :sandbox, :approval_policy, :owner_id, :caller,
                         :created_at, :started_at, :completed_at, :process_pid,
-                        :process_create_time, :result_json, :error
+                        :process_create_time, :codex_thread_id, :codex_turn_id,
+                        :result_json, :error
                     )
                     """,
                     row,
@@ -706,7 +752,8 @@ class GatewayStore:
         self.reconcile_orphaned_tasks()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued', 'running')"
+                f"SELECT COUNT(*) AS n FROM tasks WHERE status IN ({','.join('?' for _ in ACTIVE_STATUSES)})",
+                tuple(ACTIVE_STATUSES),
             ).fetchone()
         return int(row["n"] if row else 0)
 
@@ -757,6 +804,159 @@ class GatewayStore:
             reconciled += 1
         return reconciled
 
+    def create_approval(
+        self,
+        task_id: str,
+        *,
+        request: dict[str, Any],
+        risk_tier: int = 1,
+    ) -> dict[str, Any]:
+        approval_id = "ca_" + uuid.uuid4().hex[:16]
+        row = {
+            "id": approval_id,
+            "task_id": task_id,
+            "status": "pending",
+            "risk_tier": int(risk_tier),
+            "request_json": _json_dumps(self._redact_data(request)),
+            "response_json": None,
+            "created_at": _now(),
+            "decided_at": None,
+        }
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO approvals (
+                    id, task_id, status, risk_tier, request_json,
+                    response_json, created_at, decided_at
+                ) VALUES (
+                    :id, :task_id, :status, :risk_tier, :request_json,
+                    :response_json, :created_at, :decided_at
+                )
+                """,
+                row,
+            )
+        self.add_event(
+            task_id,
+            "approval_requested",
+            {
+                "approval_id": approval_id,
+                "risk_tier": int(risk_tier),
+                "request": request,
+            },
+        )
+        self.audit(
+            "approval_requested",
+            {"task_id": task_id, "approval_id": approval_id, "risk_tier": int(risk_tier)},
+        )
+        return self._approval_row(row)
+
+    def respond_approval(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        responder: Optional[str] = None,
+    ) -> dict[str, Any]:
+        normalized = str(decision or "").strip().lower()
+        if normalized in {"approve", "approved", "accept", "allow", "once"}:
+            normalized = "approved"
+            codex_choice = "once"
+        elif normalized in {"session", "always", "approve_session"}:
+            normalized = "approved"
+            codex_choice = "session"
+        elif normalized in {"deny", "denied", "decline", "reject"}:
+            normalized = "denied"
+            codex_choice = "deny"
+        else:
+            raise ValueError("decision must be approve, session, or deny")
+        response = {
+            "decision": normalized,
+            "codex_choice": codex_choice,
+            "responder": responder,
+        }
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"approval not found: {approval_id}")
+            if row["status"] != "pending":
+                return self._approval_row(row)
+            conn.execute(
+                """
+                UPDATE approvals
+                SET status = ?, response_json = ?, decided_at = ?
+                WHERE id = ?
+                """,
+                (normalized, _json_dumps(response), _now(), approval_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+        approval = self._approval_row(row)
+        self.add_event(
+            approval["task_id"],
+            "approval_decided",
+            {
+                "approval_id": approval_id,
+                "decision": normalized,
+                "responder": responder,
+            },
+        )
+        self.audit(
+            "approval_decided",
+            {"task_id": approval["task_id"], "approval_id": approval_id, "decision": normalized},
+        )
+        return approval
+
+    def list_approvals(
+        self,
+        *,
+        task_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 200)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM approvals {where} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [self._approval_row(row) for row in rows]
+
+    def wait_for_approval(
+        self,
+        approval_id: str,
+        *,
+        timeout_seconds: float,
+        poll_interval: float = 0.05,
+    ) -> Optional[dict[str, Any]]:
+        deadline = _now() + max(0.0, float(timeout_seconds))
+        while _now() <= deadline:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM approvals WHERE id = ?",
+                    (approval_id,),
+                ).fetchone()
+            if row is None:
+                return None
+            approval = self._approval_row(row)
+            if approval["status"] != "pending":
+                return approval
+            time.sleep(min(max(poll_interval, 0.01), 0.5))
+        return None
+
     def list_events(
         self,
         task_id: str,
@@ -795,6 +995,12 @@ class GatewayStore:
     def _task_row(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         data["result"] = json.loads(data.pop("result_json")) if data.get("result_json") else None
+        return data
+
+    def _approval_row(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        data = dict(row)
+        data["request"] = json.loads(data.pop("request_json")) if data.get("request_json") else None
+        data["response"] = json.loads(data.pop("response_json")) if data.get("response_json") else None
         return data
 
     def _redact_data(self, data: Any) -> Any:
@@ -887,11 +1093,18 @@ def _terminate_pid(pid: int, process_create_time: Optional[float]) -> bool:
         return False
 
 
+def make_codex_app_server_session(**kwargs: Any) -> Any:
+    from agent.transports.codex_app_server_session import CodexAppServerSession
+
+    return CodexAppServerSession(**kwargs)
+
+
 @dataclass
 class TaskRunner:
     config: GatewayConfig
     store: GatewayStore
     _processes: dict[str, subprocess.Popen[str]] = field(default_factory=dict)
+    _sessions: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def start_task(
@@ -902,6 +1115,7 @@ class TaskRunner:
         mode: str = READ_ONLY,
         model: Optional[str] = None,
         approval_policy: Optional[str] = None,
+        backend: Optional[str] = None,
         caller: Optional[str] = None,
         owner_id: str = LOCAL_OWNER_ID,
         wait: bool = False,
@@ -913,11 +1127,12 @@ class TaskRunner:
             model=model,
             approval_policy=approval_policy,
         )
+        selected_backend = self._resolve_backend(backend, mode=mode)
         task = self.store.create_task(
             mode=mode,
             workspace=preflight.workspace,
             prompt=prompt,
-            backend="codex_exec",
+            backend=selected_backend,
             model=preflight.model,
             sandbox=preflight.sandbox,
             approval_policy=preflight.approval_policy,
@@ -948,6 +1163,24 @@ class TaskRunner:
             return {"ok": False, "error": f"task not found: {task_id}"}
         if task["status"] in TERMINAL_STATUSES:
             return {"ok": True, "status": task["status"], "already_terminal": True}
+        session = None
+        with self._lock:
+            session = self._sessions.get(task_id)
+        if session is not None:
+            try:
+                session.request_interrupt()
+                self.store.add_event(task_id, "app_server_interrupt_requested", {})
+            except Exception as exc:
+                self.store.add_event(
+                    task_id,
+                    "app_server_interrupt_failed",
+                    {"error": redact_secret_text(str(exc), max_chars=500)},
+                )
+            self.store.update_task(task_id, status="cancelled", completed_at=_now())
+            try:
+                session.close()
+            except Exception:
+                logger.debug("codex app-server close failed during cancel", exc_info=True)
         if proc and proc.poll() is None:
             proc.terminate()
             self.store.add_event(task_id, "process_terminate_requested", {"pid": proc.pid})
@@ -972,6 +1205,201 @@ class TaskRunner:
         return {"ok": True, "status": "cancelled"}
 
     def _run_task(self, task_id: str, prompt: str, preflight: PreflightResult) -> None:
+        task = self.store.get_task(task_id, reconcile=False)
+        backend = task["backend"] if task else self.config.backend
+        if backend == BACKEND_APP_SERVER:
+            try:
+                self._run_app_server_task(task_id, prompt, preflight)
+                return
+            except Exception as exc:
+                logger.exception("codex app-server backend failed")
+                self.store.add_event(
+                    task_id,
+                    "app_server_failed",
+                    {"error": redact_secret_text(str(exc), max_chars=500)},
+                )
+                fallback = self.config.fallback_backend
+                if fallback == BACKEND_EXEC and not self._task_is_cancelled(task_id):
+                    self.store.update_task(task_id, backend=BACKEND_EXEC)
+                    self.store.add_event(task_id, "backend_degraded", {"fallback": BACKEND_EXEC})
+                    self._run_exec_task(task_id, prompt, preflight, degraded=True)
+                    return
+                self._finish_failed(task_id, f"codex app-server failed: {exc}")
+                return
+        self._run_exec_task(task_id, prompt, preflight)
+
+    def _resolve_backend(self, backend: Optional[str], *, mode: str) -> str:
+        selected = backend or self.config.backend
+        if selected not in SUPPORTED_BACKENDS:
+            raise ValueError(f"Unsupported backend: {selected}")
+        if mode == READ_ONLY:
+            # Codex app-server currently inherits permissions from
+            # ~/.codex/config.toml. Until stable thread/start permissions can
+            # enforce a per-task read-only profile, strict gateway read-only
+            # tasks must stay on codex exec -s read-only by default.
+            if selected == BACKEND_APP_SERVER and not self.config.allow_app_server_read_only:
+                if backend == BACKEND_APP_SERVER:
+                    raise PermissionError(
+                        "codex_app_server cannot enforce gateway read_only mode; "
+                        "use codex_exec or enable codex.allow_app_server_read_only only "
+                        "for controlled tests"
+                    )
+                return BACKEND_EXEC
+            if selected == BACKEND_AUTO and not self.config.allow_app_server_read_only:
+                return BACKEND_EXEC
+        if selected == BACKEND_AUTO:
+            return BACKEND_APP_SERVER
+        return selected
+
+    def _run_app_server_task(
+        self,
+        task_id: str,
+        prompt: str,
+        preflight: PreflightResult,
+    ) -> None:
+        artifacts = _ensure_dir(self.config.home / "artifacts" / task_id)
+        events_file = artifacts / "codex-events.jsonl"
+
+        def on_event(event: dict[str, Any]) -> None:
+            self.store.add_event(task_id, "codex_app_server_event", event)
+            _ensure_dir(events_file.parent)
+            with events_file.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.store._redact_data(event), sort_keys=True) + "\n")
+            _chmod_best_effort(events_file, 0o600)
+
+        approval_callback = self._approval_callback(task_id)
+        session = make_codex_app_server_session(
+            cwd=str(preflight.workspace),
+            codex_bin=self.config.codex_bin,
+            codex_home=str(self.config.codex_home) if self.config.codex_home else None,
+            approval_callback=approval_callback,
+            on_event=on_event,
+        )
+        self.store.update_task(task_id, status="running", started_at=_now())
+        self.store.add_event(
+            task_id,
+            "app_server_start",
+            {"cwd": str(preflight.workspace), "sandbox": preflight.sandbox},
+        )
+        with self._lock:
+            self._sessions[task_id] = session
+        try:
+            thread_id = session.ensure_started()
+            self.store.update_task(task_id, codex_thread_id=thread_id)
+            proc = getattr(getattr(session, "_client", None), "_proc", None)
+            if proc is not None:
+                self.store.update_task(
+                    task_id,
+                    process_pid=getattr(proc, "pid", None),
+                    process_create_time=_process_create_time(getattr(proc, "pid", 0)),
+                )
+            turn = session.run_turn(
+                user_input=prompt,
+                turn_timeout=float(self.config.timeout_seconds),
+            )
+        finally:
+            with self._lock:
+                self._sessions.pop(task_id, None)
+            try:
+                session.close()
+            except Exception:
+                logger.debug("codex app-server close failed", exc_info=True)
+        if self._task_is_cancelled(task_id):
+            self._record_process_exit_after_cancel(task_id, None)
+            return
+        if turn.thread_id or turn.turn_id:
+            self.store.update_task(
+                task_id,
+                codex_thread_id=turn.thread_id,
+                codex_turn_id=turn.turn_id,
+            )
+        final_message = artifacts / "final-message.md"
+        if turn.final_text:
+            _write_private_text(final_message, turn.final_text)
+        result = {
+            "backend": BACKEND_APP_SERVER,
+            "codex_thread_id": turn.thread_id,
+            "codex_turn_id": turn.turn_id,
+            "tool_iterations": turn.tool_iterations,
+            "interrupted": turn.interrupted,
+            "events_path": str(events_file) if events_file.exists() else None,
+            "final_message_path": str(final_message) if final_message.exists() else None,
+            "final_message_preview": redact_secret_text(
+                turn.final_text,
+                max_chars=self.config.event_preview_chars,
+            ),
+        }
+        status = "completed" if not turn.interrupted and turn.error is None else "failed"
+        self.store.update_task(
+            task_id,
+            status=status,
+            completed_at=_now(),
+            result_json=_json_dumps(result),
+            error=redact_secret_text(turn.error, max_chars=500) if turn.error else None,
+        )
+        self.store.add_event(task_id, "task_finished", result | {"status": status})
+        self.store.audit(
+            "task_finished",
+            {"task_id": task_id, "status": status, "backend": BACKEND_APP_SERVER},
+        )
+
+    def _approval_callback(self, task_id: str) -> Callable[..., str]:
+        def callback(command: str, description: str, allow_permanent: bool = False) -> str:
+            risk_tier = self._risk_tier_for_approval(command, description)
+            request = {
+                "command": command,
+                "description": description,
+                "allow_permanent": bool(allow_permanent),
+                "risk_tier": risk_tier,
+            }
+            approval = self.store.create_approval(
+                task_id,
+                request=request,
+                risk_tier=risk_tier,
+            )
+            self.store.update_task(task_id, status="waiting_approval")
+            decided = self.store.wait_for_approval(
+                approval["id"],
+                timeout_seconds=self.config.approval_timeout_seconds,
+            )
+            if decided is None or decided["status"] == "pending":
+                try:
+                    decided = self.store.respond_approval(
+                        approval["id"],
+                        decision="deny",
+                        responder="timeout",
+                    )
+                except Exception:
+                    decided = None
+            if not self._task_is_cancelled(task_id):
+                self.store.update_task(task_id, status="running")
+            response = decided.get("response") if decided else None
+            if isinstance(response, dict):
+                return str(response.get("codex_choice") or "deny")
+            return "deny"
+
+        return callback
+
+    def _risk_tier_for_approval(self, command: str, description: str) -> int:
+        text = f"{command}\n{description}".lower()
+        tier4 = ("sudo", "rm -rf", "security ", "keychain", "payment", "bank", "password")
+        tier3 = ("git push --force", "launchctl", "chmod 777", "curl | sh", "ssh-key", ".env")
+        if any(token in text for token in tier4):
+            return 4
+        if any(token in text for token in tier3):
+            return 3
+        if any(token in text for token in ("apply_patch", "write", "delete", "modify")):
+            return 2
+        return 1
+
+    def _run_exec_task(
+        self,
+        task_id: str,
+        prompt: str,
+        preflight: PreflightResult,
+        *,
+        degraded: bool = False,
+    ) -> None:
         artifacts = _ensure_dir(self.config.home / "artifacts" / task_id)
         last_message = artifacts / "final-message.md"
         cmd = [
@@ -1057,7 +1485,7 @@ class TaskRunner:
             "stdout_sha256": _hash_text(stdout),
             "stderr_sha256": _hash_text(stderr),
         }
-        status = "completed" if proc.returncode == 0 else "failed"
+        status = "degraded" if degraded and proc.returncode == 0 else "completed" if proc.returncode == 0 else "failed"
         self.store.update_task(
             task_id,
             status=status,
@@ -1151,7 +1579,9 @@ def health_check(config: GatewayConfig) -> dict[str, Any]:
 def capabilities(config: GatewayConfig) -> dict[str, Any]:
     return {
         "modes": sorted(SUPPORTED_MODES),
-        "backends": ["codex_exec"],
+        "backends": [BACKEND_APP_SERVER, BACKEND_EXEC],
+        "default_backend": config.backend,
+        "fallback_backend": config.fallback_backend,
         "http": {
             "host": config.server_host,
             "port": config.server_port,
@@ -1165,12 +1595,16 @@ def capabilities(config: GatewayConfig) -> dict[str, Any]:
             "codex_task_events",
             "codex_task_list",
             "codex_task_cancel",
+            "codex_approval_list",
+            "codex_approval_respond",
         ],
         "security": {
             "shell": False,
             "danger_full_access_allowed": False,
             "approval_policy_never_allowed": False,
             "workspace_allowlist_required": True,
+            "raw_app_server_network_exposed": False,
+            "read_only_uses_exec_by_default": not config.allow_app_server_read_only,
             "max_concurrent_tasks": config.max_concurrent_tasks,
         },
     }
@@ -1235,6 +1669,7 @@ def create_mcp_server(config: Optional[GatewayConfig] = None):
         workspace: str,
         mode: str = READ_ONLY,
         model: Optional[str] = None,
+        backend: Optional[str] = None,
         wait: bool = False,
     ) -> str:
         """Start a local Codex task in an allowlisted workspace.
@@ -1244,6 +1679,7 @@ def create_mcp_server(config: Optional[GatewayConfig] = None):
             workspace: Absolute path to an allowlisted git workspace.
             mode: read_only or workspace_write.
             model: Optional Codex model override.
+            backend: codex_app_server, codex_exec, or auto. Defaults to config.
             wait: If true, wait for completion before returning.
         """
         try:
@@ -1252,6 +1688,7 @@ def create_mcp_server(config: Optional[GatewayConfig] = None):
                 workspace=workspace,
                 mode=mode,
                 model=model,
+                backend=backend,
                 caller="mcp",
                 owner_id=MCP_OWNER_ID,
                 wait=wait,
@@ -1292,6 +1729,36 @@ def create_mcp_server(config: Optional[GatewayConfig] = None):
         """Cancel a running Codex task."""
         return json.dumps(runner.cancel_task(task_id, owner_id=MCP_OWNER_ID), indent=2)
 
+    @mcp.tool()
+    def codex_approval_list(task_id: Optional[str] = None, status: str = "pending", limit: int = 20) -> str:
+        """List pending Codex gateway approval requests."""
+        approvals = runner.store.list_approvals(
+            task_id=task_id,
+            status=status or None,
+            limit=limit,
+        )
+        return json.dumps({"ok": True, "approvals": approvals}, indent=2)
+
+    @mcp.tool()
+    def codex_approval_respond(
+        approval_id: str,
+        decision: str,
+        responder: str = "mcp",
+    ) -> str:
+        """Approve or deny a pending Codex gateway approval request."""
+        try:
+            approval = runner.store.respond_approval(
+                approval_id,
+                decision=decision,
+                responder=responder,
+            )
+            return json.dumps({"ok": True, "approval": approval}, indent=2)
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "error": redact_secret_text(str(exc), max_chars=500)},
+                indent=2,
+            )
+
     return mcp
 
 
@@ -1321,6 +1788,9 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/tasks":
             self._send_json({"tasks": self.runner.store.list_tasks(owner_id=self.owner_id)})
+            return
+        if parsed.path == "/v1/approvals":
+            self._send_json({"approvals": self.runner.store.list_approvals(status="pending")})
             return
         match = re.fullmatch(r"/v1/tasks/([^/]+)", parsed.path)
         if match:
@@ -1352,6 +1822,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
                     workspace=str(body.get("workspace") or ""),
                     mode=str(body.get("mode") or READ_ONLY),
                     model=body.get("model"),
+                    backend=body.get("backend"),
                     caller="http",
                     owner_id=self.owner_id,
                     wait=bool(body.get("wait", False)),
@@ -1367,6 +1838,25 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/v1/tasks/([^/]+)/cancel", parsed.path)
         if match:
             self._send_json(self.runner.cancel_task(match.group(1), owner_id=self.owner_id))
+            return
+        match = re.fullmatch(r"/v1/approvals/([^/]+)/respond", parsed.path)
+        if match:
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                approval = self.runner.store.respond_approval(
+                    match.group(1),
+                    decision=str(body.get("decision") or ""),
+                    responder="http",
+                )
+            except Exception as exc:
+                self._send_json(
+                    {"ok": False, "error": redact_secret_text(str(exc), max_chars=500)},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            self._send_json({"ok": True, "approval": approval})
             return
         self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -1467,6 +1957,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     start_p.add_argument("--workspace", required=True)
     start_p.add_argument("--mode", choices=sorted(SUPPORTED_MODES), default=READ_ONLY)
     start_p.add_argument("--model")
+    start_p.add_argument("--backend", choices=sorted(SUPPORTED_BACKENDS))
     start_p.add_argument("--wait", action="store_true")
     status_p = task_sub.add_parser("status", help="Show a task")
     status_p.add_argument("task_id")
@@ -1478,6 +1969,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     list_p.add_argument("--limit", type=int, default=20)
     cancel_p = task_sub.add_parser("cancel", help="Cancel a task")
     cancel_p.add_argument("task_id")
+
+    approval_p = sub.add_parser("approval", help="Manage approval requests")
+    approval_sub = approval_p.add_subparsers(dest="approval_command")
+    approval_list = approval_sub.add_parser("list", help="List approval requests")
+    approval_list.add_argument("--task-id")
+    approval_list.add_argument("--status", default="pending")
+    approval_list.add_argument("--limit", type=int, default=20)
+    approval_respond = approval_sub.add_parser("respond", help="Approve or deny an approval")
+    approval_respond.add_argument("approval_id")
+    approval_respond.add_argument("decision", choices=["approve", "session", "deny"])
+    approval_respond.add_argument("--responder", default="cli")
     return parser
 
 
@@ -1527,6 +2029,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     workspace=args.workspace,
                     mode=args.mode,
                     model=args.model,
+                    backend=args.backend,
                     caller="cli",
                     owner_id=LOCAL_OWNER_ID,
                     wait=bool(args.wait),
@@ -1544,6 +2047,26 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         if args.task_command == "cancel":
             _print_json(runner.cancel_task(args.task_id))
+            return 0
+    if args.command == "approval":
+        store = GatewayStore(cfg)
+        if args.approval_command == "list":
+            _print_json(
+                store.list_approvals(
+                    task_id=args.task_id,
+                    status=args.status or None,
+                    limit=args.limit,
+                )
+            )
+            return 0
+        if args.approval_command == "respond":
+            _print_json(
+                store.respond_approval(
+                    args.approval_id,
+                    decision=args.decision,
+                    responder=args.responder,
+                )
+            )
             return 0
     parser.print_help()
     return 2
