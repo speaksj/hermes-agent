@@ -1,7 +1,7 @@
 # Dept Eng Discord Routing Spec
 
 Date: 2026-05-14
-Status: Implemented and verified
+Status: Amended and verified
 Owner: Hermes Agent
 
 ## Problem
@@ -54,14 +54,19 @@ binding entries.
 
 ## Target Behavior
 
-`#dept-eng` should work like the other trusted department channels, with one
-additional engineering-specific routing behavior:
+`#dept-eng` should work like a trusted engineering department channel, with one
+additional durability requirement: Discord conversation threads and kanban
+tickets must stay mapped.
 
 - Top-level messages in `#dept-eng` are accepted without a bot mention.
-- Hermes replies directly in `#dept-eng` rather than creating a per-message
-  thread.
+- Hermes auto-creates a Discord thread for each accepted top-level request and
+  replies inside that thread.
 - The session receives an engineering-specific channel prompt on every turn.
 - New sessions auto-load the `engineering-department` skill.
+- The gateway creates or reuses one kanban ticket per Discord thread/message
+  before starting agentic work.
+- The ticket receives user/assistant comments, terminal notification
+  subscriptions, and running/done/blocked status updates for the gateway turn.
 - Existing Discord safety controls remain active:
   - allowed users and roles still apply
   - ignored channels still win
@@ -79,6 +84,12 @@ Runtime config shape:
 discord:
   free_response_channels:
     - "1504325971132813312"
+  channel_kanban_bindings:
+    - id: "1504325971132813312"
+      board: default
+      tenant: dept-eng
+      required: true
+      track_status: true
   channel_skill_bindings:
     - id: "1504325971132813312"
       skills:
@@ -108,7 +119,7 @@ Runtime env additions:
 
 ```bash
 DISCORD_ALLOWED_CHANNELS=...,1504325971132813312
-DISCORD_NO_THREAD_CHANNELS=...,1504325971132813312
+# Do not include #dept-eng in DISCORD_NO_THREAD_CHANNELS; it must auto-thread.
 ```
 
 ## Acceptance Criteria
@@ -116,20 +127,26 @@ DISCORD_NO_THREAD_CHANNELS=...,1504325971132813312
 1. A message in `#dept-eng` without a bot mention passes the Discord adapter
    mention gate when the channel is configured as free-response.
 2. A message in `#dept-eng` is not rejected by `DISCORD_ALLOWED_CHANNELS`.
-3. Top-level `#dept-eng` messages do not auto-create threads when
-   `DISCORD_NO_THREAD_CHANNELS` includes the channel.
+3. Top-level `#dept-eng` messages auto-create Discord threads when
+   `DISCORD_AUTO_THREAD=true` and the channel is absent from
+   `DISCORD_NO_THREAD_CHANNELS`.
 4. A dispatched `MessageEvent` for `#dept-eng` includes:
    - `auto_skill == ["engineering-department"]`
    - a non-empty engineering channel prompt
-   - `source.chat_id == "1504325971132813312"`
-   - `source.chat_type == "group"` for direct in-channel handling
+   - `source.parent_chat_id == "1504325971132813312"`
+   - `source.chat_type == "thread"` for thread-backed handling
 5. Thread or forum child messages inherit engineering skill and prompt from a
    parent binding when applicable.
-6. Documentation explains the complete channel wiring surface and corrects any
+6. A configured `channel_kanban_bindings` entry causes the gateway to:
+   - create/reuse a ticket by source idempotency key
+   - mirror the user request and assistant response as comments
+   - subscribe the Discord thread to terminal task events
+   - mark the mapped run running before work and done/blocked after work
+7. Documentation explains the complete channel wiring surface and corrects any
    stale statement that free-response channels automatically bypass threading.
-7. Focused tests for this path pass.
-8. Coverage for the new routing coverage surface is at least 80%.
-9. The runtime config is updated and Hermes Agent is relaunched.
+8. Focused tests for this path pass.
+9. Coverage for the new routing coverage surface is at least 80%.
+10. The runtime config is updated and Hermes Agent is relaunched.
 
 ## Test Plan
 
@@ -139,10 +156,12 @@ Add focused gateway tests that cover the full engineering channel contract:
   and string-normalized `channel_prompts`
 - unmentioned `#dept-eng` messages are accepted when the channel is
   free-response
-- `DISCORD_NO_THREAD_CHANNELS` keeps `#dept-eng` replies direct and prevents
-  auto-thread creation
+- absence from `DISCORD_NO_THREAD_CHANNELS` lets `#dept-eng` auto-create a
+  Discord thread
 - the resulting event has engineering skill and prompt metadata
 - parent-channel inheritance works for child thread dispatch
+- kanban sync creates/reuses the mapped ticket, comments, subscription, and
+  status lifecycle
 
 Run:
 
@@ -173,8 +192,9 @@ Engineering review pass:
 - Treat the runtime env allowlist as a hard gate. Do not auto-expand
   `DISCORD_ALLOWED_CHANNELS` from prompts or skill bindings because that would
   turn descriptive routing config into authorization.
-- Keep `DISCORD_NO_THREAD_CHANNELS` explicit. `free_response_channels` controls
-  mention admission, not the response surface. Department lanes need both.
+- Keep `DISCORD_NO_THREAD_CHANNELS` out of the engineering channel. Free
+  response controls mention admission, while auto-threading controls the
+  response surface and gives each engineering ticket a stable Discord thread.
 - Cover the negative cases in tests: allowed-channel drift and free-response
   drift must each fail closed.
 
@@ -182,9 +202,9 @@ Engineering review pass:
 
 1. Update repo docs and tests.
 2. Update live `~/.hermes/config.yaml` with the `#dept-eng` free-response,
-   prompt, and skill binding entries.
-3. Update live `~/.hermes/.env` with the `#dept-eng` allowed-channel and
-   no-thread entries.
+   prompt, skill binding, and kanban binding entries.
+3. Update live `~/.hermes/.env` with the `#dept-eng` allowed-channel entry and
+   remove it from `DISCORD_NO_THREAD_CHANNELS`.
 4. Run focused tests and coverage.
 5. Commit and push the repo changes.
 6. Relaunch Hermes Agent.
@@ -202,6 +222,9 @@ Repo changes:
   `free_response_channels` automatically disabled auto-threading.
 - Updated the `engineering-department` skill and repo agent guidance to list
   the full channel wiring surface.
+- Added `discord.channel_kanban_bindings`, gateway source-to-ticket
+  idempotency, comments, subscriptions, and running/done/blocked status sync
+  for configured channels.
 
 Live runtime changes:
 
@@ -210,8 +233,9 @@ Live runtime changes:
 - Added a `channel_skill_bindings` entry that auto-loads
   `engineering-department` for `1504325971132813312`.
 - Added an ENG channel prompt for `1504325971132813312`.
+- Added a `channel_kanban_bindings` entry for `1504325971132813312`.
 - Added `1504325971132813312` to `.env` `DISCORD_ALLOWED_CHANNELS`.
-- Added `1504325971132813312` to `.env` `DISCORD_NO_THREAD_CHANNELS`.
+- Removed `1504325971132813312` from `.env` `DISCORD_NO_THREAD_CHANNELS`.
 
 Verification:
 
@@ -240,8 +264,8 @@ Remove `1504325971132813312` from:
 
 - `discord.free_response_channels`
 - `discord.channel_skill_bindings`
+- `discord.channel_kanban_bindings`
 - `discord.channel_prompts`
 - `DISCORD_ALLOWED_CHANNELS`
-- `DISCORD_NO_THREAD_CHANNELS`
 
 Then relaunch Hermes Agent.

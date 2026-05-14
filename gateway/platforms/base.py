@@ -1256,6 +1256,45 @@ def resolve_channel_skills(
     return None
 
 
+def resolve_channel_kanban_binding(
+    config_extra: dict,
+    channel_id: str,
+    parent_id: str | None = None,
+) -> dict | None:
+    """Resolve kanban sync settings for a channel/thread from platform config.
+
+    Config format::
+
+        channel_kanban_bindings:
+          - id: "123456"       # channel/forum ID
+            board: "default"   # optional
+            tenant: "dept-eng" # optional
+
+    The exact channel wins, with parent fallback for Discord/Slack threads.
+    Returns a shallow copy so callers can annotate it safely.
+    """
+    bindings = config_extra.get("channel_kanban_bindings") or []
+    if not isinstance(bindings, list) or not bindings:
+        return None
+    ids_to_check: list[str] = []
+    if channel_id:
+        ids_to_check.append(str(channel_id))
+    if parent_id:
+        ids_to_check.append(str(parent_id))
+    if not ids_to_check:
+        return None
+    ids = set(ids_to_check)
+    for entry in bindings:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = str(entry.get("id", "")).strip()
+        if entry_id and entry_id in ids:
+            resolved = dict(entry)
+            resolved["id"] = entry_id
+            return resolved
+    return None
+
+
 class BasePlatformAdapter(ABC):
     """
     Base class for platform adapters.

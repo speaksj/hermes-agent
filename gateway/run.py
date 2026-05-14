@@ -645,6 +645,7 @@ from gateway.platforms.base import (
     MessageType,
     _reply_anchor_for_event,
     merge_pending_message_event,
+    resolve_channel_kanban_binding,
 )
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -7592,6 +7593,20 @@ class GatewayRunner:
         if message_text is None:
             return
 
+        kanban_sync: Optional[Dict[str, Any]] = None
+        try:
+            kanban_sync = await self._ensure_gateway_kanban_sync(event, source)
+        except Exception as exc:
+            logger.error("Blocking gateway turn because kanban sync failed: %s", exc)
+            return (
+                "⚠️ I could not sync this engineering request to the kanban board, "
+                "so I did not start the agentic work. Check the gateway logs and "
+                f"kanban database, then retry. Error: {exc}"
+            )
+        kanban_note = self._kanban_context_note(kanban_sync)
+        if kanban_note:
+            context_prompt = f"{context_prompt}\n\n{kanban_note}"
+
         # Bind this gateway run generation to the adapter's active-session
         # event so deferred post-delivery callbacks can be released by the
         # same run that registered them.
@@ -7933,6 +7948,12 @@ class GatewayRunner:
 
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))
+            await self._complete_gateway_kanban_sync(
+                kanban_sync,
+                response or "",
+                failed=agent_failed_early,
+                error=agent_result.get("error") if agent_failed_early else None,
+            )
             if self._should_send_voice_reply(event, response, agent_messages, already_sent=_already_sent):
                 await self._send_voice_reply(event, response)
 
@@ -8017,19 +8038,33 @@ class GatewayRunner:
                 # 500 with a large session often means the payload is too large
                 # for the API to process — treat it the same way.
                 if _hist_len > 50:
-                    return (
+                    error_response = (
                         "⚠️ Session too large for the model's context window.\n"
                         "Use /compact to compress the conversation, or "
                         "/reset to start fresh."
                     )
+                    await self._complete_gateway_kanban_sync(
+                        kanban_sync if "kanban_sync" in locals() else None,
+                        error_response,
+                        failed=True,
+                        error=f"{error_type}: {error_detail}",
+                    )
+                    return error_response
                 elif status_code == 400:
                     status_hint = " The request was rejected by the API."
-            return (
+            error_response = (
                 f"Sorry, I encountered an error ({error_type}).\n"
                 f"{error_detail}\n"
                 f"{status_hint}"
                 "Try again or use /reset to start a fresh session."
             )
+            await self._complete_gateway_kanban_sync(
+                kanban_sync if "kanban_sync" in locals() else None,
+                error_response,
+                failed=True,
+                error=f"{error_type}: {error_detail}",
+            )
+            return error_response
         finally:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
@@ -12269,6 +12304,255 @@ class GatewayRunner:
     def _reply_anchor_for_event(event: MessageEvent) -> Optional[str]:
         """Return the platform-specific reply anchor for GatewayRunner sends."""
         return _reply_anchor_for_event(event)
+
+    def _kanban_binding_for_source(self, source: SessionSource) -> Optional[Dict[str, Any]]:
+        """Return channel-level kanban sync config for this source, if any."""
+        if not source or not source.platform:
+            return None
+        extra: Dict[str, Any] = {}
+        adapter = self.adapters.get(source.platform)
+        if adapter is not None:
+            extra = getattr(getattr(adapter, "config", None), "extra", {}) or {}
+        if not extra:
+            platform_cfg = self.config.platforms.get(source.platform) if self.config else None
+            extra = getattr(platform_cfg, "extra", {}) if platform_cfg else {}
+        return resolve_channel_kanban_binding(
+            extra or {},
+            str(getattr(source, "chat_id", "") or ""),
+            str(getattr(source, "parent_chat_id", "") or "") or None,
+        )
+
+    @staticmethod
+    def _binding_bool(binding: Dict[str, Any], key: str, default: bool) -> bool:
+        value = binding.get(key, default)
+        if isinstance(value, str):
+            return value.strip().lower() not in {"false", "0", "no", "off"}
+        return bool(value)
+
+    @staticmethod
+    def _binding_list(binding: Dict[str, Any], plural: str, singular: str) -> Optional[list[str]]:
+        value = binding.get(plural)
+        if value is None:
+            value = binding.get(singular)
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return [value] if value.strip() else None
+        if isinstance(value, list):
+            cleaned = [str(item).strip() for item in value if str(item).strip()]
+            return cleaned or None
+        return None
+
+    @staticmethod
+    def _kanban_workspace_from_binding(binding: Dict[str, Any]) -> tuple[str, Optional[str]]:
+        workspace = str(binding.get("workspace") or "").strip()
+        kind = str(binding.get("workspace_kind") or "").strip()
+        path = binding.get("workspace_path")
+        if workspace and not kind:
+            if workspace in {"scratch", "worktree"}:
+                kind = workspace
+                path = None
+            elif workspace.startswith("dir:"):
+                kind = "dir"
+                path = workspace.split(":", 1)[1]
+        return (kind or "scratch", str(path).strip() if path else None)
+
+    @staticmethod
+    def _kanban_origin_key(event: MessageEvent, source: SessionSource) -> str:
+        platform = getattr(source.platform, "value", source.platform) or "unknown"
+        platform = str(platform).lower()
+        thread_id = str(getattr(source, "thread_id", "") or "")
+        if thread_id:
+            parent = str(getattr(source, "parent_chat_id", "") or getattr(source, "chat_id", "") or "")
+            return f"gateway:{platform}:thread:{parent}:{thread_id}"
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        message_id = str(getattr(event, "message_id", "") or getattr(source, "message_id", "") or "")
+        return f"gateway:{platform}:message:{chat_id}:{message_id}"
+
+    @staticmethod
+    def _cap_kanban_text(text: str, limit: int = 6000) -> str:
+        text = str(text or "").strip()
+        if len(text) <= limit:
+            return text
+        return text[: limit - 40].rstrip() + "\n\n...[truncated for kanban]"
+
+    def _kanban_title_for_event(self, event: MessageEvent) -> str:
+        text = str(getattr(event, "text", "") or "").strip()
+        first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        if not first:
+            msg_type = getattr(getattr(event, "message_type", None), "value", None) or "message"
+            first = f"Discord {msg_type} request"
+        return first[:97] + "..." if len(first) > 100 else first
+
+    def _kanban_user_comment_for_event(self, event: MessageEvent, source: SessionSource) -> str:
+        platform = getattr(source.platform, "value", source.platform) or "unknown"
+        lines = [
+            "Gateway request received.",
+            "",
+            f"- Platform: `{platform}`",
+            f"- Chat: `{getattr(source, 'chat_name', '') or getattr(source, 'chat_id', '')}`",
+            f"- Chat ID: `{getattr(source, 'chat_id', '')}`",
+        ]
+        if getattr(source, "parent_chat_id", None):
+            lines.append(f"- Parent chat ID: `{source.parent_chat_id}`")
+        if getattr(source, "thread_id", None):
+            lines.append(f"- Thread ID: `{source.thread_id}`")
+        if getattr(event, "message_id", None):
+            lines.append(f"- Message ID: `{event.message_id}`")
+        if getattr(source, "user_name", None) or getattr(source, "user_id", None):
+            lines.append(f"- User: `{source.user_name or source.user_id}`")
+        lines.extend(["", "Request:", "", self._cap_kanban_text(getattr(event, "text", "") or "")])
+        return "\n".join(lines)
+
+    async def _ensure_gateway_kanban_sync(
+        self,
+        event: MessageEvent,
+        source: SessionSource,
+    ) -> Optional[Dict[str, Any]]:
+        """Create/reopen the mapped kanban ticket for a configured channel."""
+        binding = self._kanban_binding_for_source(source)
+        if not binding:
+            return None
+
+        required = self._binding_bool(binding, "required", True)
+        track_status = self._binding_bool(binding, "track_status", True)
+        try:
+            from hermes_cli import kanban_db as _kb
+
+            board = binding.get("board") or binding.get("board_slug") or None
+            if board:
+                _kb.init_db(board=str(board))
+            else:
+                _kb.init_db()
+            idempotency_key = self._kanban_origin_key(event, source)
+            workspace_kind, workspace_path = self._kanban_workspace_from_binding(binding)
+            assignee = binding.get("assignee")
+            tenant = binding.get("tenant")
+            priority = int(binding.get("priority", 0) or 0)
+            ttl_seconds = int(binding.get("claim_ttl_seconds", _kb.DEFAULT_CLAIM_TTL_SECONDS) or _kb.DEFAULT_CLAIM_TTL_SECONDS)
+            skills = self._binding_list(binding, "skills", "skill")
+            author = f"gateway:{getattr(source.platform, 'value', source.platform)}"
+            if getattr(source, "user_name", None):
+                author = f"{author}:{source.user_name}"
+
+            with _kb.connect(board=str(board) if board else None) as conn:
+                existing = _kb.find_task_by_idempotency_key(conn, idempotency_key)
+                task_id = _kb.create_task(
+                    conn,
+                    title=self._kanban_title_for_event(event),
+                    body=self._kanban_user_comment_for_event(event, source),
+                    assignee=str(assignee).strip() if assignee else None,
+                    created_by=author,
+                    workspace_kind=workspace_kind,
+                    workspace_path=workspace_path,
+                    tenant=str(tenant).strip() if tenant else None,
+                    priority=priority,
+                    idempotency_key=idempotency_key,
+                    skills=skills,
+                )
+                run_id = None
+                if track_status:
+                    run_id = _kb.begin_gateway_task_run(
+                        conn,
+                        task_id,
+                        claimer=f"gateway:{getattr(source.platform, 'value', source.platform)}",
+                        ttl_seconds=ttl_seconds,
+                        profile=str(binding.get("profile") or assignee or "gateway"),
+                    )
+                _kb.add_comment(
+                    conn,
+                    task_id,
+                    author=author,
+                    body=self._kanban_user_comment_for_event(event, source),
+                )
+                platform = getattr(source.platform, "value", source.platform)
+                _kb.add_notify_sub(
+                    conn,
+                    task_id=task_id,
+                    platform=str(platform).lower(),
+                    chat_id=str(getattr(source, "chat_id", "") or ""),
+                    thread_id=str(getattr(source, "thread_id", "") or "") or None,
+                    user_id=str(getattr(source, "user_id", "") or "") or None,
+                    notifier_profile=getattr(self, "_kanban_notifier_profile", None) or self._active_profile_name(),
+                )
+                task = _kb.get_task(conn, task_id)
+            return {
+                "task_id": task_id,
+                "board": str(board) if board else None,
+                "binding": binding,
+                "idempotency_key": idempotency_key,
+                "run_id": run_id,
+                "track_status": track_status,
+                "created": existing is None,
+                "status": getattr(task, "status", None),
+            }
+        except Exception as exc:
+            logger.exception("Gateway kanban sync failed")
+            if required:
+                raise RuntimeError(f"Kanban sync failed before agent start: {exc}") from exc
+            return None
+
+    async def _complete_gateway_kanban_sync(
+        self,
+        sync: Optional[Dict[str, Any]],
+        response: str,
+        *,
+        failed: bool = False,
+        error: Optional[str] = None,
+    ) -> None:
+        """Close the gateway-mapped kanban run and mirror the assistant reply."""
+        if not sync:
+            return
+        try:
+            from hermes_cli import kanban_db as _kb
+
+            task_id = sync["task_id"]
+            board = sync.get("board")
+            run_id = sync.get("run_id")
+            summary = self._cap_kanban_text(error or response or "Gateway turn finished.", 4000)
+            with _kb.connect(board=board) as conn:
+                if response:
+                    _kb.add_comment(
+                        conn,
+                        task_id,
+                        author="gateway:assistant",
+                        body="Assistant response:\n\n" + self._cap_kanban_text(response),
+                    )
+                if sync.get("track_status", True):
+                    if failed:
+                        _kb.block_task(
+                            conn,
+                            task_id,
+                            reason=summary,
+                            expected_run_id=int(run_id) if run_id else None,
+                        )
+                    else:
+                        _kb.complete_task(
+                            conn,
+                            task_id,
+                            result=summary,
+                            summary=summary,
+                            metadata={
+                                "source": "gateway",
+                                "idempotency_key": sync.get("idempotency_key"),
+                            },
+                            expected_run_id=int(run_id) if run_id else None,
+                        )
+        except Exception:
+            logger.exception("Gateway kanban completion sync failed")
+
+    @staticmethod
+    def _kanban_context_note(sync: Optional[Dict[str, Any]]) -> str:
+        if not sync:
+            return ""
+        board = sync.get("board") or "default"
+        return (
+            "[Kanban sync]\n"
+            f"- Board: `{board}`\n"
+            f"- Ticket: `{sync.get('task_id')}`\n"
+            "- This Discord thread/message is mapped to that ticket. Keep user-visible status, "
+            "comments, and final handoff consistent with the board."
+        )
 
 
     # ------------------------------------------------------------------

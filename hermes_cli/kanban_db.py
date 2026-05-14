@@ -1549,6 +1549,24 @@ def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     return Task.from_row(row) if row else None
 
 
+def find_task_by_idempotency_key(
+    conn: sqlite3.Connection,
+    idempotency_key: str,
+    *,
+    include_archived: bool = False,
+) -> Optional[Task]:
+    """Return the newest task for an idempotency key, if one exists."""
+    if not idempotency_key:
+        return None
+    query = "SELECT * FROM tasks WHERE idempotency_key = ?"
+    params: list[Any] = [idempotency_key]
+    if not include_archived:
+        query += " AND status != 'archived'"
+    query += " ORDER BY created_at DESC LIMIT 1"
+    row = conn.execute(query, params).fetchone()
+    return Task.from_row(row) if row else None
+
+
 def list_tasks(
     conn: sqlite3.Connection,
     *,
@@ -2078,6 +2096,105 @@ def claim_task(
             run_id=run_id,
         )
         return get_task(conn, task_id)
+
+
+def begin_gateway_task_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    claimer: str,
+    ttl_seconds: int = DEFAULT_CLAIM_TTL_SECONDS,
+    profile: Optional[str] = None,
+) -> Optional[int]:
+    """Mark a gateway-owned ticket as running and return its run id.
+
+    Gateway-synced tickets track a user-facing conversation turn rather than a
+    dispatcher-spawned worker process. This helper deliberately accepts
+    ready/blocked/done/triage tickets so follow-up messages in the same
+    Discord/Slack thread can reopen the mapped card, append a fresh run, and
+    close it again after the agent responds.
+    """
+    now = int(time.time())
+    lock = claimer or _claimer_id()
+    expires = now + int(ttl_seconds)
+    with write_txn(conn):
+        row = conn.execute(
+            """
+            SELECT status, current_run_id, assignee, current_step_key,
+                   max_runtime_seconds
+              FROM tasks
+             WHERE id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if not row or row["status"] == "archived":
+            return None
+
+        if row["status"] == "running" and row["current_run_id"]:
+            return int(row["current_run_id"])
+
+        if row["current_run_id"]:
+            conn.execute(
+                """
+                UPDATE task_runs
+                   SET status = 'reclaimed',
+                       outcome = 'reclaimed',
+                       summary = COALESCE(summary, 'gateway reopened mapped ticket'),
+                       ended_at = ?,
+                       claim_lock = NULL,
+                       claim_expires = NULL,
+                       worker_pid = NULL
+                 WHERE id = ?
+                   AND ended_at IS NULL
+                """,
+                (now, int(row["current_run_id"])),
+            )
+
+        run_cur = conn.execute(
+            """
+            INSERT INTO task_runs (
+                task_id, profile, step_key, status,
+                claim_lock, claim_expires, max_runtime_seconds,
+                started_at
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                profile or row["assignee"] or lock,
+                row["current_step_key"],
+                lock,
+                expires,
+                row["max_runtime_seconds"],
+                now,
+            ),
+        )
+        run_id = int(run_cur.lastrowid or 0)
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status         = 'running',
+                   claim_lock     = ?,
+                   claim_expires  = ?,
+                   worker_pid     = NULL,
+                   started_at     = COALESCE(started_at, ?),
+                   completed_at   = NULL,
+                   current_run_id = ?
+             WHERE id = ?
+               AND status != 'archived'
+            """,
+            (lock, expires, now, run_id, task_id),
+        )
+        if cur.rowcount != 1:
+            conn.execute("DELETE FROM task_runs WHERE id = ?", (run_id,))
+            return None
+        _append_event(
+            conn,
+            task_id,
+            "gateway_run_started",
+            {"lock": lock, "expires": expires, "run_id": run_id},
+            run_id=run_id,
+        )
+        return run_id
 
 
 def heartbeat_claim(

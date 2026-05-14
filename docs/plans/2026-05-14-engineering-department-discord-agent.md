@@ -104,12 +104,16 @@ discord:
     - "ENGINEERING_CHANNEL_ID"
   free_response_channels:
     - "ENGINEERING_CHANNEL_ID"
-  no_thread_channels:
-    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
         - engineering-department
+  channel_kanban_bindings:
+    - id: "ENGINEERING_CHANNEL_ID"
+      board: default
+      tenant: dept-eng
+      required: true
+      track_status: true
   channel_prompts:
     "ENGINEERING_CHANNEL_ID": |
       You are the Hermes Agent Engineering Department. Treat requests here as
@@ -244,4 +248,3 @@ In the engineering channel, ask: Use codex-gateway workspace_write mode in
 /Users/chaseungjae/.hermes/hermes-agent to make one safe docs-only change, run
 the focused test, and summarize the diff.
 ```
-

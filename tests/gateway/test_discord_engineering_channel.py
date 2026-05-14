@@ -67,8 +67,11 @@ def _ensure_discord_mock():
 _ensure_discord_mock()
 
 import gateway.platforms.discord as discord_platform  # noqa: E402
-from gateway.config import Platform, load_gateway_config  # noqa: E402
+from gateway.config import GatewayConfig, Platform, load_gateway_config  # noqa: E402
+from gateway.platforms.base import MessageEvent, MessageType  # noqa: E402
 from gateway.platforms.discord import DiscordAdapter  # noqa: E402
+from gateway.run import GatewayRunner  # noqa: E402
+from gateway.session import SessionSource  # noqa: E402
 
 
 class FakeTextChannel:
@@ -127,7 +130,7 @@ def make_message(*, channel, content: str, mentions=None):
     )
 
 
-def _set_department_env(monkeypatch, *, allowed=True, no_thread=True):
+def _set_department_env(monkeypatch, *, allowed=True, no_thread=False):
     allowed_channels = [GENERAL_CHANNEL_ID]
     if allowed:
         allowed_channels.append(DEPT_ENG_CHANNEL_ID)
@@ -140,23 +143,28 @@ def _set_department_env(monkeypatch, *, allowed=True, no_thread=True):
 
 
 @pytest.mark.asyncio
-async def test_dept_eng_accepts_unmentioned_message_with_skill_prompt_and_inline_reply(adapter, monkeypatch):
+async def test_dept_eng_accepts_unmentioned_message_with_skill_prompt_and_threaded_reply(adapter, monkeypatch):
     _set_department_env(monkeypatch)
-    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(parent=FakeTextChannel()))
+    parent = FakeTextChannel()
+    thread = FakeThread(parent=parent)
+    adapter._auto_create_thread = AsyncMock(return_value=thread)
 
     message = make_message(
-        channel=FakeTextChannel(),
+        channel=parent,
         content="investigate a Hermes gateway bug",
     )
 
     await adapter._handle_message(message)
 
-    adapter._auto_create_thread.assert_not_awaited()
+    adapter._auto_create_thread.assert_awaited_once()
     adapter.handle_message.assert_awaited_once()
     event = adapter.handle_message.await_args.args[0]
     assert event.text == "investigate a Hermes gateway bug"
-    assert event.source.chat_id == DEPT_ENG_CHANNEL_ID
-    assert event.source.chat_type == "group"
+    assert event.source.chat_id == str(thread.id)
+    assert event.source.thread_id == str(thread.id)
+    assert event.source.parent_chat_id == DEPT_ENG_CHANNEL_ID
+    assert event.source.chat_type == "thread"
+    assert event.source.message_id == "123"
     assert event.auto_skill == ["engineering-department"]
     assert event.channel_prompt == ENG_PROMPT
 
@@ -226,12 +234,16 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
                 "  allowed_channels:",
                 f"    - '{GENERAL_CHANNEL_ID}'",
                 f"    - '{DEPT_ENG_CHANNEL_ID}'",
-                "  no_thread_channels:",
-                f"    - '{DEPT_ENG_CHANNEL_ID}'",
                 "  channel_skill_bindings:",
                 f"    - id: '{DEPT_ENG_CHANNEL_ID}'",
                 "      skills:",
                 "        - engineering-department",
+                "  channel_kanban_bindings:",
+                f"    - id: '{DEPT_ENG_CHANNEL_ID}'",
+                "      board: default",
+                "      tenant: dept-eng",
+                "      required: true",
+                "      track_status: true",
                 "  channel_prompts:",
                 f"    '{DEPT_ENG_CHANNEL_ID}': |",
                 "      Department context: ENG (eng).",
@@ -256,6 +268,142 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
     assert extra["channel_skill_bindings"] == [
         {"id": DEPT_ENG_CHANNEL_ID, "skills": ["engineering-department"]},
     ]
+    assert extra["channel_kanban_bindings"] == [
+        {
+            "id": DEPT_ENG_CHANNEL_ID,
+            "board": "default",
+            "tenant": "dept-eng",
+            "required": True,
+            "track_status": True,
+        },
+    ]
     assert extra["channel_prompts"][DEPT_ENG_CHANNEL_ID].startswith("Department context: ENG")
     assert os.getenv("DISCORD_ALLOWED_CHANNELS") == f"{GENERAL_CHANNEL_ID},{DEPT_ENG_CHANNEL_ID}"
-    assert os.getenv("DISCORD_NO_THREAD_CHANNELS") == DEPT_ENG_CHANNEL_ID
+    assert os.getenv("DISCORD_NO_THREAD_CHANNELS") == ""
+
+
+@pytest.mark.asyncio
+async def test_dept_eng_kanban_sync_maps_thread_to_ticket_and_closes_run(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+
+    config = GatewayConfig()
+    config.platforms[Platform.DISCORD] = PlatformConfig(enabled=True, token="fake-token")
+    config.platforms[Platform.DISCORD].extra = {
+        "channel_kanban_bindings": [
+            {
+                "id": DEPT_ENG_CHANNEL_ID,
+                "board": "default",
+                "tenant": "dept-eng",
+                "required": True,
+                "track_status": True,
+            }
+        ]
+    }
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = config
+    runner.adapters = {}
+    runner._kanban_notifier_profile = "default"
+
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="1504327000000000000",
+        chat_name="sj_agents_server / #dept-eng / bug thread",
+        chat_type="thread",
+        user_id="42",
+        user_name="smartwater_goldfish",
+        thread_id="1504327000000000000",
+        parent_chat_id=DEPT_ENG_CHANNEL_ID,
+        message_id="123",
+    )
+    event = MessageEvent(
+        text="Fix dept-eng ticket tracking",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="123",
+    )
+
+    sync = await runner._ensure_gateway_kanban_sync(event, source)
+    assert sync is not None
+    assert sync["created"] is True
+    assert sync["run_id"]
+    await runner._complete_gateway_kanban_sync(sync, "Done: fixed and tested.")
+
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect() as conn:
+        task = kb.get_task(conn, sync["task_id"])
+        assert task is not None
+        assert task.status == "done"
+        assert task.tenant == "dept-eng"
+        assert task.idempotency_key == "gateway:discord:thread:1504325971132813312:1504327000000000000"
+        comments = kb.list_comments(conn, task.id)
+        assert any("Fix dept-eng ticket tracking" in c.body for c in comments)
+        assert any("Done: fixed and tested" in c.body for c in comments)
+        subs = kb.list_notify_subs(conn, task.id)
+        assert subs == [
+            {
+                "task_id": task.id,
+                "platform": "discord",
+                "chat_id": "1504327000000000000",
+                "thread_id": "1504327000000000000",
+                "user_id": "42",
+                "notifier_profile": "default",
+                "created_at": subs[0]["created_at"],
+                "last_event_id": 0,
+            }
+        ]
+
+
+@pytest.mark.asyncio
+async def test_dept_eng_kanban_sync_reuses_existing_thread_ticket(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+
+    config = GatewayConfig()
+    config.platforms[Platform.DISCORD] = PlatformConfig(enabled=True, token="fake-token")
+    config.platforms[Platform.DISCORD].extra = {
+        "channel_kanban_bindings": [{"id": DEPT_ENG_CHANNEL_ID, "tenant": "dept-eng"}]
+    }
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = config
+    runner.adapters = {}
+    runner._kanban_notifier_profile = "default"
+
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="1504327000000000000",
+        chat_name="bug thread",
+        chat_type="thread",
+        user_id="42",
+        user_name="smartwater_goldfish",
+        thread_id="1504327000000000000",
+        parent_chat_id=DEPT_ENG_CHANNEL_ID,
+        message_id="123",
+    )
+    first = MessageEvent(
+        text="Initial request",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="123",
+    )
+    second = MessageEvent(
+        text="Follow-up status update",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="124",
+    )
+
+    sync1 = await runner._ensure_gateway_kanban_sync(first, source)
+    await runner._complete_gateway_kanban_sync(sync1, "Initial response")
+    sync2 = await runner._ensure_gateway_kanban_sync(second, source)
+
+    assert sync1["task_id"] == sync2["task_id"]
+    assert sync2["created"] is False
+
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect() as conn:
+        task = kb.get_task(conn, sync2["task_id"])
+        assert task.status == "running"
+        comments = kb.list_comments(conn, task.id)
+        assert any("Initial request" in c.body for c in comments)
+        assert any("Follow-up status update" in c.body for c in comments)

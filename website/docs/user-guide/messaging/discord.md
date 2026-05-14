@@ -309,6 +309,7 @@ discord:
   no_thread_channels: []          # Channel IDs where bot responds without threading
   channel_prompts: {}             # Per-channel ephemeral system prompts
   channel_skill_bindings: []      # Auto-load skills for dedicated channels/forums
+  channel_kanban_bindings: []     # Mirror channel/thread requests to kanban tickets
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
     roles: false                  # @role pings (default: false)
@@ -446,6 +447,29 @@ Behavior:
 - Bindings apply only when a session starts. Use `/new` after changing bindings if a channel already has an active session.
 - Combine with `channel_prompts` for per-channel operating rules such as workspace, safety, or reporting expectations.
 
+#### `discord.channel_kanban_bindings`
+
+**Type:** list — **Default:** `[]`
+
+Automatically maps messages from a Discord channel or parent thread to kanban tickets. Hermes creates or reuses one ticket per Discord thread (or per top-level message when auto-threading is disabled), mirrors user and assistant comments, subscribes the Discord source to terminal task events, and marks the ticket running/done/blocked around the gateway turn.
+
+```yaml
+discord:
+  channel_kanban_bindings:
+    - id: "1234567890"
+      board: default
+      tenant: dept-eng
+      required: true
+      track_status: true
+```
+
+Behavior:
+- Exact thread/channel ID matches win.
+- If a message arrives inside a thread and that thread has no explicit binding, Hermes falls back to the parent channel ID.
+- `required: true` fails closed: Hermes does not start the agentic turn if the kanban write fails.
+- `track_status: true` starts a gateway-owned run before the agent begins and closes it after the response.
+- Optional fields mirror `kanban create`: `board`, `tenant`, `assignee`, `priority`, `workspace`, `workspace_kind`, `workspace_path`, `skill`/`skills`.
+
 #### Dedicated engineering channels
 
 For a trusted engineering channel that should behave like an agentic department lane, configure all of the routing layers together:
@@ -456,12 +480,16 @@ discord:
     - "ENGINEERING_CHANNEL_ID"
   free_response_channels:
     - "ENGINEERING_CHANNEL_ID"
-  no_thread_channels:
-    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
         - engineering-department
+  channel_kanban_bindings:
+    - id: "ENGINEERING_CHANNEL_ID"
+      board: default
+      tenant: dept-eng
+      required: true
+      track_status: true
   channel_prompts:
     "ENGINEERING_CHANNEL_ID": |
       Department context: ENG (eng).
@@ -470,7 +498,7 @@ discord:
       focused tests, and report changed files plus residual risk.
 ```
 
-When `DISCORD_ALLOWED_CHANNELS` or `DISCORD_NO_THREAD_CHANNELS` are set in `.env`, update those env vars too. Env vars win over `config.yaml` defaults.
+When `DISCORD_ALLOWED_CHANNELS` is set in `.env`, update that env var too. Do not add the engineering channel to `DISCORD_NO_THREAD_CHANNELS` unless you intentionally want loose inline channel messages instead of one thread-backed ticket per request. Env vars win over `config.yaml` defaults.
 
 #### `group_sessions_per_user`
 

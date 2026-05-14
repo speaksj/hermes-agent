@@ -52,12 +52,16 @@ discord:
     - "ENGINEERING_CHANNEL_ID"
   free_response_channels:
     - "ENGINEERING_CHANNEL_ID"
-  no_thread_channels:
-    - "ENGINEERING_CHANNEL_ID"
   channel_skill_bindings:
     - id: "ENGINEERING_CHANNEL_ID"
       skills:
         - engineering-department
+  channel_kanban_bindings:
+    - id: "ENGINEERING_CHANNEL_ID"
+      board: default
+      tenant: dept-eng
+      required: true
+      track_status: true
   channel_prompts:
     "ENGINEERING_CHANNEL_ID": |
       You are the Hermes Agent Engineering Department. Use allowlisted local
@@ -65,8 +69,10 @@ discord:
       changes small, test them, and report files plus residual risk.
 ```
 
-If `DISCORD_ALLOWED_CHANNELS` or `DISCORD_NO_THREAD_CHANNELS` are set in the
-runtime `.env`, add the same channel ID there too. Env vars win over
+If `DISCORD_ALLOWED_CHANNELS` is set in the runtime `.env`, add the same
+channel ID there too. Do not add the engineering channel to
+`DISCORD_NO_THREAD_CHANNELS` unless you intentionally want loose inline channel
+messages instead of one Discord thread per request. Env vars win over
 `config.yaml` defaults.
 
 ## Quick Reference
@@ -100,6 +106,9 @@ Use these tools and surfaces:
 8. Summarize changed files, verification, and residual risk.
 9. When asked to commit, create small commits grouped by ticket or coherent
    behavior slice.
+10. When the gateway provides a kanban ticket ID in context, keep all status,
+    comments, and final handoff consistent with that ticket. Do not start
+    durable engineering work if required kanban sync failed.
 
 ## Safety Rules
 
