@@ -3520,6 +3520,107 @@ def test_gateway_dispatcher_watcher_env_truthy_uses_config(monkeypatch):
     )
 
 
+def test_gateway_dispatcher_watcher_skips_manual_boards(monkeypatch, kanban_home):
+    """manual_boards are trackers: dispatcher must not spawn from them."""
+    import asyncio
+    from gateway.run import GatewayRunner
+    import hermes_cli.config as _cfg_mod
+
+    kb.create_board("personal", name="Personal")
+    with kb.connect(board="personal") as conn:
+        kb.create_task(conn, title="do not dispatch", assignee="default")
+
+    calls: list[str] = []
+
+    def fake_dispatch_once(conn, *, board=None, **kwargs):
+        calls.append(board or "default")
+        return SimpleNamespace(
+            spawned=[],
+            reclaimed=0,
+            crashed=[],
+            protocol_violations=[],
+            timed_out=[],
+            promoted=0,
+            auto_blocked=[],
+        )
+
+    monkeypatch.setattr(
+        _cfg_mod,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "dispatch_in_gateway": True,
+                "dispatch_interval_seconds": 1,
+                "manual_boards": ["personal"],
+            }
+        },
+    )
+    monkeypatch.setattr(kb, "dispatch_once", fake_dispatch_once)
+
+    async def one_tick():
+        runner = object.__new__(GatewayRunner)
+        runner._running = True
+        task = asyncio.create_task(runner._kanban_dispatcher_watcher())
+        await asyncio.sleep(6.2)
+        runner._running = False
+        await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(one_tick())
+    assert "personal" not in calls
+    assert "default" in calls
+
+
+def test_gateway_dispatcher_watcher_skips_manual_board_by_resolved_db_path(monkeypatch, kanban_home):
+    """Env-pinned DB aliases must not bypass manual-board dispatch skips."""
+    import asyncio
+    from gateway.run import GatewayRunner
+    import hermes_cli.config as _cfg_mod
+
+    personal_db = kb.kanban_db_path(board="personal")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(personal_db))
+    kb.create_board("personal", name="Personal")
+    with kb.connect(board="personal") as conn:
+        kb.create_task(conn, title="do not dispatch through default alias", assignee="default")
+
+    calls: list[str] = []
+
+    def fake_dispatch_once(conn, *, board=None, **kwargs):
+        calls.append(board or "default")
+        return SimpleNamespace(
+            spawned=[],
+            reclaimed=0,
+            crashed=[],
+            protocol_violations=[],
+            timed_out=[],
+            promoted=0,
+            auto_blocked=[],
+        )
+
+    monkeypatch.setattr(
+        _cfg_mod,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "dispatch_in_gateway": True,
+                "dispatch_interval_seconds": 1,
+                "manual_boards": ["personal"],
+            }
+        },
+    )
+    monkeypatch.setattr(kb, "dispatch_once", fake_dispatch_once)
+
+    async def one_tick():
+        runner = object.__new__(GatewayRunner)
+        runner._running = True
+        task = asyncio.create_task(runner._kanban_dispatcher_watcher())
+        await asyncio.sleep(6.2)
+        runner._running = False
+        await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(one_tick())
+    assert calls == []
+
+
 # ---------------------------------------------------------------------------
 # Hallucination gate (created_cards verify + prose scan)
 # ---------------------------------------------------------------------------

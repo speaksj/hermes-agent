@@ -190,6 +190,20 @@ up on the next tick (60s by default).
 kanban:
   dispatch_in_gateway: true        # default
   dispatch_interval_seconds: 60    # default
+  manual_boards: []                # board slugs that are passive trackers
+```
+
+Use `kanban.manual_boards` for boards that should exist in the Kanban UI but
+must not become worker queues. Hermes may create and comment tickets on those
+boards when a gateway binding points there, but it will not auto-dispatch
+workers from them and gateway-synced turns do not auto-transition cards to
+`running` or `done`. This is useful for personal trackers where you want
+manual status control:
+
+```yaml
+kanban:
+  manual_boards:
+    - personal
 ```
 
 Override the config flag at runtime via `HERMES_KANBAN_DISPATCH_IN_GATEWAY=0`

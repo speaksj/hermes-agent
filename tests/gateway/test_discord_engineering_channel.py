@@ -289,6 +289,143 @@ def test_config_bridges_dept_eng_discord_contract(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_manual_kanban_board_creates_ticket_without_status_automation(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    import hermes_cli.config as config_mod
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: {"kanban": {"manual_boards": ["personal"]}},
+    )
+    kb.create_board("personal", name="Personal")
+
+    config = GatewayConfig()
+    config.platforms[Platform.DISCORD] = PlatformConfig(enabled=True, token="fake-token")
+    config.platforms[Platform.DISCORD].extra = {
+        "channel_kanban_bindings": [
+            {
+                "id": DEPT_ENG_CHANNEL_ID,
+                "board": "personal",
+                "tenant": "personal",
+                "required": True,
+                "track_status": True,
+            }
+        ]
+    }
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = config
+    runner.adapters = {}
+    runner._kanban_notifier_profile = "default"
+
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="1504327000000000000",
+        chat_name="personal tracker thread",
+        chat_type="thread",
+        user_id="42",
+        user_name="smartwater_goldfish",
+        thread_id="1504327000000000000",
+        parent_chat_id=DEPT_ENG_CHANNEL_ID,
+        message_id="123",
+    )
+    event = MessageEvent(
+        text="Track a personal project manually",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="123",
+    )
+
+    sync = await runner._ensure_gateway_kanban_sync(event, source)
+    assert sync is not None
+    assert sync["board"] == "personal"
+    assert sync["manual_board"] is True
+    assert sync["track_status"] is False
+    assert sync["run_id"] is None
+    assert "manual/passive" in runner._kanban_context_note(sync)
+    await runner._complete_gateway_kanban_sync(sync, "Not auto-completing this tracker card.")
+
+    with kb.connect(board="personal") as conn:
+        task = kb.get_task(conn, sync["task_id"])
+        assert task is not None
+        assert task.status == "ready"
+        assert task.tenant == "personal"
+        assert task.current_run_id is None
+        comments = kb.list_comments(conn, task.id)
+        assert any("Track a personal project manually" in c.body for c in comments)
+        assert any("Not auto-completing this tracker card" in c.body for c in comments)
+
+
+@pytest.mark.asyncio
+async def test_manual_kanban_gateway_sync_detects_env_pinned_db_alias(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    import hermes_cli.config as config_mod
+    from hermes_cli import kanban_db as kb
+
+    personal_db = kb.kanban_db_path(board="personal")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(personal_db))
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: {"kanban": {"manual_boards": ["personal"]}},
+    )
+    kb.create_board("personal", name="Personal")
+
+    config = GatewayConfig()
+    config.platforms[Platform.DISCORD] = PlatformConfig(enabled=True, token="fake-token")
+    config.platforms[Platform.DISCORD].extra = {
+        "channel_kanban_bindings": [
+            {
+                "id": DEPT_ENG_CHANNEL_ID,
+                # Binding intentionally omits board/default. HERMES_KANBAN_DB
+                # makes it resolve to the same physical DB as manual board
+                # "personal", so status automation must still stay off.
+                "tenant": "personal",
+                "required": True,
+                "track_status": True,
+            }
+        ]
+    }
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = config
+    runner.adapters = {}
+    runner._kanban_notifier_profile = "default"
+
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="1504327000000000001",
+        chat_name="personal tracker alias thread",
+        chat_type="thread",
+        user_id="42",
+        user_name="smartwater_goldfish",
+        thread_id="1504327000000000001",
+        parent_chat_id=DEPT_ENG_CHANNEL_ID,
+        message_id="123",
+    )
+    event = MessageEvent(
+        text="Track another personal project manually",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="123",
+    )
+
+    sync = await runner._ensure_gateway_kanban_sync(event, source)
+    assert sync is not None
+    assert sync["board"] is None
+    assert sync["manual_board"] is True
+    assert sync["track_status"] is False
+    assert sync["run_id"] is None
+    await runner._complete_gateway_kanban_sync(sync, "Should remain manually tracked.")
+
+    with kb.connect(board="personal") as conn:
+        task = kb.get_task(conn, sync["task_id"])
+        assert task is not None
+        assert task.status == "ready"
+        assert task.current_run_id is None
+
+
+@pytest.mark.asyncio
 async def test_dept_eng_kanban_sync_maps_thread_to_ticket_and_closes_run(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
 

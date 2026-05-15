@@ -1458,6 +1458,10 @@ DEFAULT_CONFIG = {
         # same task/profile (spawn_failed, timed_out, or crashed). Reassignment
         # resets the streak for the new profile.
         "failure_limit": 2,
+        # Board slugs that are intentionally passive. The gateway may still
+        # create/comment tickets on these boards, but it must not auto-dispatch
+        # workers or auto-advance gateway-synced tickets through running/done.
+        "manual_boards": [],
         # Best-effort Kanban -> gbrain page reflection. Disabled by default
         # so fresh installs and tests do not require a gbrain CLI or database.
         # When enabled, Kanban write transactions commit first, then the

@@ -4672,6 +4672,31 @@ class GatewayRunner:
                     except Exception:
                         pass
 
+        def _manual_board_db_paths() -> set[str]:
+            """Resolve manual-board slugs to physical DB paths.
+
+            Slug checks cover the normal case. Path checks cover env-pinned or
+            aliased deployments where two slugs can resolve to the same DB.
+            """
+            paths: set[str] = set()
+            for manual_slug in self._manual_kanban_boards_from_config():
+                try:
+                    paths.add(str(_kb.kanban_db_path(board=manual_slug).expanduser().resolve()))
+                except Exception:
+                    continue
+            return paths
+
+        def _board_is_manual(slug: str, manual_slugs: set[str], manual_paths: set[str]) -> bool:
+            if slug in manual_slugs:
+                return True
+            if not manual_paths:
+                return False
+            try:
+                db_path = str(_kb.kanban_db_path(board=slug).expanduser().resolve())
+            except Exception:
+                return False
+            return db_path in manual_paths
+
         def _tick_once() -> "list[tuple[str, Optional[object]]]":
             """Run one dispatch_once per board. Returns (slug, result) pairs.
 
@@ -4683,9 +4708,23 @@ class GatewayRunner:
                 boards = _kb.list_boards(include_archived=False)
             except Exception:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            manual_boards = self._manual_kanban_boards_from_config()
+            manual_paths = _manual_board_db_paths()
+            seen_db_paths: set[str] = set()
             out: list[tuple[str, "Optional[object]"]] = []
             for b in boards:
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
+                try:
+                    db_path = str(_kb.kanban_db_path(board=slug).expanduser().resolve())
+                except Exception:
+                    db_path = ""
+                if db_path and db_path in seen_db_paths:
+                    continue
+                if db_path:
+                    seen_db_paths.add(db_path)
+                if _board_is_manual(slug, manual_boards, manual_paths):
+                    logger.debug("kanban dispatcher: skipping manual board %s", slug)
+                    continue
                 out.append((slug, _tick_once_for_board(slug)))
             return out
 
@@ -4705,8 +4744,21 @@ class GatewayRunner:
                 boards = _kb.list_boards(include_archived=False)
             except Exception:
                 boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            manual_boards = self._manual_kanban_boards_from_config()
+            manual_paths = _manual_board_db_paths()
+            seen_db_paths: set[str] = set()
             for b in boards:
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
+                try:
+                    db_path = str(_kb.kanban_db_path(board=slug).expanduser().resolve())
+                except Exception:
+                    db_path = ""
+                if db_path and db_path in seen_db_paths:
+                    continue
+                if db_path:
+                    seen_db_paths.add(db_path)
+                if _board_is_manual(slug, manual_boards, manual_paths):
+                    continue
                 conn = None
                 try:
                     conn = _kb.connect(board=slug)
@@ -12371,6 +12423,63 @@ class GatewayRunner:
         return None
 
     @staticmethod
+    def _normalize_kanban_board_slug(slug: Any) -> Optional[str]:
+        """Normalize a configured board slug without importing kanban_db."""
+        text = str(slug or "").strip().lower()
+        return text or None
+
+    @classmethod
+    def _manual_kanban_boards_from_config(cls) -> set[str]:
+        """Return configured board slugs that should stay human-managed.
+
+        Manual boards still receive gateway-created/commented tickets, but
+        Hermes must not auto-dispatch workers or auto-transition their tickets
+        through running/done. This lets users keep personal/project trackers in
+        the same Kanban UI without accidentally turning them into work queues.
+        """
+        try:
+            from hermes_cli.config import load_config as _load_config
+
+            cfg = _load_config()
+        except Exception:
+            return set()
+        kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        raw = kanban_cfg.get("manual_boards") or []
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, (list, tuple, set)):
+            return set()
+        out: set[str] = set()
+        for item in raw:
+            normed = cls._normalize_kanban_board_slug(item)
+            if normed:
+                out.add(normed)
+        return out
+
+    @classmethod
+    def _is_manual_kanban_board(cls, board: Optional[str]) -> bool:
+        normed = cls._normalize_kanban_board_slug(board or "default") or "default"
+        manual_boards = cls._manual_kanban_boards_from_config()
+        if normed in manual_boards:
+            return True
+        if not manual_boards:
+            return False
+        try:
+            from hermes_cli import kanban_db as _kb
+
+            board_path = str(_kb.kanban_db_path(board=normed).expanduser().resolve())
+        except Exception:
+            return False
+        for manual_slug in manual_boards:
+            try:
+                manual_path = str(_kb.kanban_db_path(board=manual_slug).expanduser().resolve())
+            except Exception:
+                continue
+            if board_path == manual_path:
+                return True
+        return False
+
+    @staticmethod
     def _kanban_workspace_from_binding(binding: Dict[str, Any]) -> tuple[str, Optional[str]]:
         workspace = str(binding.get("workspace") or "").strip()
         kind = str(binding.get("workspace_kind") or "").strip()
@@ -12443,11 +12552,14 @@ class GatewayRunner:
 
         required = self._binding_bool(binding, "required", True)
         track_status = self._binding_bool(binding, "track_status", True)
+        board_slug = str(binding.get("board") or binding.get("board_slug") or "").strip()
+        board = board_slug or None
+        manual_board = self._is_manual_kanban_board(board)
+        if manual_board:
+            track_status = False
         try:
             from hermes_cli import kanban_db as _kb
 
-            board_slug = str(binding.get("board") or binding.get("board_slug") or "").strip()
-            board = board_slug or None
             if board is not None:
                 _kb.init_db(board=board)
             else:
@@ -12522,6 +12634,7 @@ class GatewayRunner:
                 "idempotency_key": idempotency_key,
                 "run_id": run_id,
                 "track_status": track_status,
+                "manual_board": manual_board,
                 "created": existing is None,
                 "status": getattr(task, "status", None),
             }
@@ -12585,6 +12698,15 @@ class GatewayRunner:
         if not sync:
             return ""
         board = sync.get("board") or "default"
+        if sync.get("manual_board"):
+            return (
+                "[Kanban sync]\n"
+                f"- Board: `{board}` (manual/passive)\n"
+                f"- Ticket: `{sync.get('task_id')}`\n"
+                "- This Discord thread/message is mapped to that ticket for tracking only. "
+                "Do not auto-dispatch workers or auto-change ticket status unless the user "
+                "explicitly asks."
+            )
         return (
             "[Kanban sync]\n"
             f"- Board: `{board}`\n"

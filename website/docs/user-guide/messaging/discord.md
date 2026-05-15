@@ -489,6 +489,7 @@ Behavior:
 - `required: true` fails closed: Hermes does not start the agentic turn if the kanban write fails.
 - `track_status: true` starts a gateway-owned run before the agent begins and closes it after the response.
 - Optional fields mirror `kanban create`: `board`, `tenant`, `assignee`, `priority`, `workspace`, `workspace_kind`, `workspace_path`, `skill`/`skills`.
+- If the configured `board` is listed in `kanban.manual_boards`, Hermes still creates and comments the ticket but treats it as a passive tracker: no gateway-owned run is opened, the card is not auto-moved to `running` or `done`, and the dispatcher skips that board entirely.
 
 #### Dedicated engineering channels
 
