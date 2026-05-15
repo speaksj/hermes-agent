@@ -130,6 +130,46 @@ def _get_service_pids() -> set:
     return pids
 
 
+def _launchd_pid() -> int | None:
+    """Return the PID launchd reports for the current gateway job, if any."""
+    if not is_macos():
+        return None
+
+    label = get_launchd_label()
+    try:
+        result = subprocess.run(
+            ["launchctl", "list", label],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    for line in result.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == label:
+            try:
+                pid = int(parts[0])
+                return pid if pid > 0 else None
+            except ValueError:
+                continue
+
+        stripped = line.strip()
+        if stripped.startswith('"PID"') or stripped.startswith("PID"):
+            try:
+                value = stripped.split("=", 1)[1].strip().rstrip(";")
+                pid = int(value)
+                return pid if pid > 0 else None
+            except (IndexError, ValueError):
+                continue
+
+    return None
+
+
 def _get_parent_pid(pid: int) -> int | None:
     """Return the parent PID for ``pid``, or ``None`` when unavailable.
 
@@ -2808,6 +2848,8 @@ def generate_launchd_plist() -> str:
         <string>{venv_dir}</string>
         <key>HERMES_HOME</key>
         <string>{hermes_home}</string>
+        <key>HERMES_GATEWAY_SERVICE_MANAGER</key>
+        <string>launchd</string>
     </dict>
     
     <key>RunAtLoad</key>
@@ -2988,6 +3030,53 @@ def _wait_for_gateway_exit(timeout: float = 10.0, force_after: float | None = 5.
     return True
 
 
+def _wait_for_launchd_service_restart(previous_pid: int | None = None, timeout: float = 60.0) -> bool:
+    """Wait until launchd has a replacement gateway with a healthy runtime state."""
+    import time
+    from gateway.status import get_running_pid
+
+    deadline = time.monotonic() + timeout
+    printed_runtime_wait = False
+
+    while time.monotonic() < deadline:
+        candidate_pids: list[int] = []
+        launchd_pid = _launchd_pid()
+        if launchd_pid:
+            candidate_pids.append(launchd_pid)
+
+        try:
+            running_pid = get_running_pid()
+        except Exception:
+            running_pid = None
+        if running_pid and running_pid not in candidate_pids:
+            candidate_pids.append(running_pid)
+
+        for pid in candidate_pids:
+            if previous_pid is not None and pid == previous_pid:
+                continue
+            runtime_state = _gateway_runtime_status_for_pid(pid)
+            gateway_state = (runtime_state or {}).get("gateway_state")
+            if gateway_state == "running":
+                print(f"✓ Service restarted (PID {pid})")
+                return True
+            if gateway_state == "startup_failed":
+                reason = (runtime_state or {}).get("exit_reason") or "startup failed"
+                print(f"⚠ launchd service process restarted (PID {pid}), but gateway startup failed: {reason}")
+                return False
+            if not printed_runtime_wait:
+                print(f"⏳ launchd service process started (PID {pid}); waiting for gateway runtime...")
+                printed_runtime_wait = True
+
+        time.sleep(1)
+
+    print(
+        f"⚠ launchd service did not report a healthy replacement gateway within {int(timeout)}s.\n"
+        "  Check status: hermes gateway status\n"
+        "  Check logs:   tail -n 80 ~/.hermes/logs/gateway.log"
+    )
+    return False
+
+
 def launchd_restart():
     label = get_launchd_label()
     target = f"{_launchd_domain()}/{label}"
@@ -2995,21 +3084,18 @@ def launchd_restart():
     from gateway.status import get_running_pid
 
     try:
-        pid = get_running_pid()
-        if pid is not None and _request_gateway_self_restart(pid):
-            print("✓ Service restart requested")
-            return
+        refresh_launchd_plist_if_needed()
+        pid = get_running_pid() or _launchd_pid()
         if pid is not None:
-            try:
-                terminate_pid(pid, force=False)
-            except (ProcessLookupError, PermissionError, OSError):
-                pid = None
-            if pid is not None:
-                exited = _wait_for_gateway_exit(timeout=drain_timeout, force_after=None)
-                if not exited:
-                    print(f"⚠ Gateway drain timed out after {drain_timeout:.0f}s — forcing launchd restart")
+            print(f"⏳ Asking launchd gateway PID {pid} to restart gracefully")
+            if _graceful_restart_via_sigusr1(pid, drain_timeout + 5):
+                if _wait_for_launchd_service_restart(previous_pid=pid, timeout=max(60.0, drain_timeout + 30)):
+                    return
+                print("⚠ Graceful launchd restart did not become healthy; forcing launchd restart")
+            else:
+                print(f"⚠ Gateway drain timed out after {drain_timeout:.0f}s — forcing launchd restart")
         subprocess.run(["launchctl", "kickstart", "-k", target], check=True, timeout=90)
-        print("✓ Service restarted")
+        _wait_for_launchd_service_restart(previous_pid=pid, timeout=90)
     except subprocess.CalledProcessError as e:
         if e.returncode not in {3, 113}:
             raise
@@ -3018,7 +3104,7 @@ def launchd_restart():
         plist_path = get_launchd_plist_path()
         subprocess.run(["launchctl", "bootstrap", _launchd_domain(), str(plist_path)], check=True, timeout=30)
         subprocess.run(["launchctl", "kickstart", target], check=True, timeout=30)
-        print("✓ Service restarted")
+        _wait_for_launchd_service_restart(previous_pid=None, timeout=90)
 
 def launchd_status(deep: bool = False):
     plist_path = get_launchd_plist_path()

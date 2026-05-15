@@ -8886,7 +8886,8 @@ class GatewayRunner:
         # restarts us.  The detached subprocess approach (setsid + bash)
         # doesn't work under systemd because KillMode=mixed kills all
         # processes in the cgroup, including the detached helper.
-        _under_service = bool(os.environ.get("INVOCATION_ID"))  # systemd sets this
+        service_manager = os.environ.get("HERMES_GATEWAY_SERVICE_MANAGER", "").strip().lower()
+        _under_service = bool(os.environ.get("INVOCATION_ID")) or service_manager in {"systemd", "launchd"}
         if _under_service:
             self.request_restart(detached=False, via_service=True)
         else:

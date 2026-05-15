@@ -13,6 +13,9 @@ const ACTION_NAMES: Record<SystemAction, string> = {
   update: "hermes-update",
 };
 
+const ACTION_POLL_MS = 1500;
+const MAX_ACTION_POLL_ERRORS = 6;
+
 export function SystemActionsProvider({
   children,
 }: {
@@ -36,26 +39,61 @@ export function SystemActionsProvider({
     if (!activeAction) return;
     const name = ACTION_NAMES[activeAction];
     let cancelled = false;
+    let pollErrors = 0;
+
+    const finish = (resp: ActionStatusResponse) => {
+      setActionStatus(resp);
+      const ok = resp.exit_code === 0;
+      setToast({
+        type: ok ? "success" : "error",
+        message: ok
+          ? t.status.actionFinished
+          : `${t.status.actionFailed} (exit ${resp.exit_code ?? "?"})`,
+      });
+    };
 
     const poll = async () => {
       try {
         const resp = await api.getActionStatus(name);
         if (cancelled) return;
+        pollErrors = 0;
         setActionStatus(resp);
         if (!resp.running) {
-          const ok = resp.exit_code === 0;
-          setToast({
-            type: ok ? "success" : "error",
-            message: ok
-              ? t.status.actionFinished
-              : `${t.status.actionFailed} (exit ${resp.exit_code ?? "?"})`,
-          });
+          finish(resp);
           return;
         }
       } catch {
-        // transient fetch error; keep polling
+        pollErrors += 1;
+        if (activeAction === "restart") {
+          try {
+            const status = await api.getStatus();
+            if (cancelled) return;
+            if (status.gateway_running && status.gateway_state !== "startup_failed") {
+              finish({
+                name,
+                running: false,
+                exit_code: 0,
+                pid: status.gateway_pid,
+                lines: [],
+              });
+              return;
+            }
+          } catch {
+            // Keep the original action polling retry behavior below.
+          }
+        }
+        if (pollErrors >= MAX_ACTION_POLL_ERRORS) {
+          finish({
+            name,
+            running: false,
+            exit_code: null,
+            pid: null,
+            lines: [],
+          });
+          return;
+        }
       }
-      if (!cancelled) setTimeout(poll, 1500);
+      if (!cancelled) setTimeout(poll, ACTION_POLL_MS);
     };
 
     poll();
