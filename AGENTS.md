@@ -322,7 +322,7 @@ The registry handles schema collection, dispatch, availability checking, and err
 ### Top-level `config.yaml` sections (non-exhaustive):
 
 `model`, `agent`, `terminal`, `compression`, `display`, `stt`, `tts`,
-`memory`, `security`, `delegation`, `smart_model_routing`, `checkpoints`,
+`memory`, `security`, `delegation`, `model_routing`, `checkpoints`,
 `auxiliary`, `curator`, `skills`, `gateway`, `logging`, `cron`, `profiles`,
 `plugins`, `honcho`.
 

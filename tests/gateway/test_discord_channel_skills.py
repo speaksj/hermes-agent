@@ -64,6 +64,28 @@ class TestResolveChannelSkills:
         assert adapter._resolve_channel_skills("100") == ["a", "b", "c"]
 
 
+def test_discord_session_context_enforces_concise_honest_style():
+    from gateway.config import Platform
+    from gateway.session import SessionContext, SessionSource, build_session_context_prompt
+
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="123",
+        chat_name="#general",
+        chat_type="channel",
+        user_id="u1",
+        user_name="SJ",
+    )
+    prompt = build_session_context_prompt(
+        SessionContext(source=source, connected_platforms=[Platform.DISCORD], home_channels={})
+    ).lower()
+
+    assert "discord communication policy" in prompt
+    assert "clear" in prompt
+    assert "concise" in prompt
+    assert "honest" in prompt
+
+
 def test_config_bridges_discord_channel_skill_bindings(monkeypatch, tmp_path):
     """Top-level discord.channel_skill_bindings becomes platform extra config."""
     import yaml

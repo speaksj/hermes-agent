@@ -392,6 +392,9 @@ def load_cli_config() -> Dict[str, Any]:
             "base_url": "",    # Direct OpenAI-compatible endpoint for subagents
             "api_key": "",     # API key for delegation.base_url (falls back to OPENAI_API_KEY)
         },
+        "model_routing": {
+            "enabled": False,
+        },
         "onboarding": {
             # First-touch hint flags (see agent/onboarding.py).  Each hint is
             # shown once per install then latched here.
@@ -2539,6 +2542,10 @@ class HermesCLI:
         # rebuild the agent when provider / model / base_url changes across
         # turns (e.g. after /model or credential rotation).
         self._active_agent_route_signature = None
+        self._pending_route_max_tokens = None
+        self._pending_route_reasoning_config = None
+        self._pending_route_service_tier = None
+        self._pending_route_provider_sort = None  # OpenRouter provider sort for the current routed turn
 
         # Agent will be initialized on first use
         self.agent: Optional[AIAgent] = None
@@ -4024,12 +4031,14 @@ class HermesCLI:
     def _resolve_turn_agent_config(self, user_message: str) -> dict:
         """Build the effective model/runtime config for a single user turn.
 
-        Always uses the session's primary model/provider.  If the user has
-        toggled `/fast` on and the current model supports Priority
-        Processing / Anthropic fast mode, attach `request_overrides` so the
-        API call is marked accordingly.
+        Applies deterministic model_routing config before the API call: classify
+        the turn, choose a model tier, cap max output tokens, and set reasoning
+        effort. If `/fast` is enabled and the model supports Priority
+        Processing / Anthropic fast mode, attach `request_overrides` as well.
         """
         from hermes_cli.models import resolve_fast_mode_overrides
+        from hermes_constants import parse_reasoning_effort
+        from agent.model_router import select_model_route
 
         runtime = {
             "api_key": self.api_key,
@@ -4040,30 +4049,62 @@ class HermesCLI:
             "args": list(self.acp_args or []),
             "credential_pool": getattr(self, "_credential_pool", None),
         }
+        routing_cfg = CLI_CONFIG.get("model_routing") if isinstance(CLI_CONFIG, dict) else {}
+        if not isinstance(routing_cfg, dict):
+            routing_cfg = {}
+        decision = select_model_route(
+            user_message,
+            platform="cli",
+            config=routing_cfg,
+            current_model=self.model,
+            current_provider=self.provider,
+        )
+        effective_model = decision.model or self.model
+        effective_reasoning = parse_reasoning_effort(decision.reasoning_effort or "") or getattr(self, "reasoning_config", None)
+        effective_service_tier = decision.service_tier or getattr(self, "service_tier", None)
+
         route = {
-            "model": self.model,
+            "model": effective_model,
             "runtime": runtime,
+            "max_tokens": decision.max_tokens,
+            "reasoning_config": effective_reasoning,
+            "service_tier": effective_service_tier,
+            "provider_sort": decision.provider_sort,
             "signature": (
-                self.model,
+                effective_model,
                 runtime["provider"],
                 runtime["base_url"],
                 runtime["api_mode"],
                 runtime["command"],
                 tuple(runtime["args"]),
+                decision.max_tokens,
+                repr(effective_reasoning),
+                effective_service_tier,
+                decision.provider_sort,
             ),
         }
 
-        service_tier = getattr(self, "service_tier", None)
-        if not service_tier:
-            route["request_overrides"] = None
-            return route
-
-        try:
-            overrides = resolve_fast_mode_overrides(route["model"])
-        except Exception:
-            overrides = None
-        route["request_overrides"] = overrides
+        overrides = {}
+        if effective_service_tier:
+            try:
+                overrides = resolve_fast_mode_overrides(route["model"]) or {}
+            except Exception:
+                overrides = {}
+        route["request_overrides"] = overrides or None
+        self._pending_route_max_tokens = decision.max_tokens
+        self._pending_route_reasoning_config = effective_reasoning
+        self._pending_route_service_tier = effective_service_tier
+        self._pending_route_provider_sort = decision.provider_sort
         return route
+
+    @staticmethod
+    def _sanitize_request_overrides(request_overrides: dict | None) -> dict:
+        """Drop Hermes-internal sentinel keys before provider API calls."""
+        return {
+            key: value
+            for key, value in dict(request_overrides or {}).items()
+            if not str(key).startswith("_hermes_")
+        }
 
     def _init_agent(self, *, model_override: str = None, runtime_override: dict = None, request_overrides: dict | None = None) -> bool:
         """
@@ -4143,6 +4184,10 @@ class HermesCLI:
                 pass
         
         try:
+            request_overrides = self._sanitize_request_overrides(request_overrides)
+            _route_reasoning_config = self._pending_route_reasoning_config or self.reasoning_config
+            _route_service_tier = self._pending_route_service_tier or self.service_tier
+            _route_max_tokens = self._pending_route_max_tokens
             runtime = runtime_override or {
                 "api_key": self.api_key,
                 "base_url": self.base_url,
@@ -4169,13 +4214,14 @@ class HermesCLI:
                 quiet_mode=not self.verbose,
                 ephemeral_system_prompt=self.system_prompt if self.system_prompt else None,
                 prefill_messages=self.prefill_messages or None,
-                reasoning_config=self.reasoning_config,
-                service_tier=self.service_tier,
+                reasoning_config=_route_reasoning_config,
+                service_tier=_route_service_tier,
+                max_tokens=_route_max_tokens,
                 request_overrides=request_overrides,
                 providers_allowed=self._providers_only,
                 providers_ignored=self._providers_ignore,
                 providers_order=self._providers_order,
-                provider_sort=self._provider_sort,
+                provider_sort=self._pending_route_provider_sort or self._provider_sort or "",
                 provider_require_parameters=self._provider_require_params,
                 provider_data_collection=self._provider_data_collection,
                 openrouter_min_coding_score=self._openrouter_min_coding_score,
@@ -4213,6 +4259,10 @@ class HermesCLI:
                 runtime.get("api_mode"),
                 runtime.get("command"),
                 tuple(runtime.get("args") or ()),
+                _route_max_tokens,
+                repr(_route_reasoning_config),
+                _route_service_tier,
+                self._pending_route_provider_sort,
             )
 
             # Force-create DB row on /title intent, then apply title.
@@ -7814,13 +7864,14 @@ class HermesCLI:
                     session_id=task_id,
                     platform="cli",
                     session_db=self._session_db,
-                    reasoning_config=self.reasoning_config,
-                    service_tier=self.service_tier,
-                    request_overrides=turn_route.get("request_overrides"),
+                    reasoning_config=turn_route.get("reasoning_config") or self.reasoning_config,
+                    service_tier=turn_route.get("service_tier") or self.service_tier,
+                    max_tokens=turn_route.get("max_tokens"),
+                    request_overrides=self._sanitize_request_overrides(turn_route.get("request_overrides")),
                     providers_allowed=self._providers_only,
                     providers_ignored=self._providers_ignore,
                     providers_order=self._providers_order,
-                    provider_sort=self._provider_sort,
+                    provider_sort=turn_route.get("provider_sort") or self._provider_sort or "",
                     provider_require_parameters=self._provider_require_params,
                     provider_data_collection=self._provider_data_collection,
                     openrouter_min_coding_score=self._openrouter_min_coding_score,
@@ -13553,7 +13604,7 @@ def main(
                 if cli._init_agent(
                     model_override=turn_route["model"],
                     runtime_override=turn_route["runtime"],
-                    request_overrides=turn_route.get("request_overrides"),
+                    request_overrides=cli._sanitize_request_overrides(turn_route.get("request_overrides")),
                 ):
                     cli.agent.quiet_mode = True
                     cli.agent.suppress_status_output = True

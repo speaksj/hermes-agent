@@ -202,6 +202,9 @@ def test_runtime_resolution_rebuilds_agent_on_routing_change(monkeypatch):
 
 def test_cli_turn_routing_uses_primary_when_disabled(monkeypatch):
     cli = _import_cli()
+    config_copy = dict(cli.CLI_CONFIG)
+    config_copy["model_routing"] = {"enabled": False}
+    monkeypatch.setattr(cli, "CLI_CONFIG", config_copy)
     shell = cli.HermesCLI(model="gpt-5", compact=True, max_turns=1)
     shell.provider = "openrouter"
     shell.api_mode = "chat_completions"
@@ -212,6 +215,78 @@ def test_cli_turn_routing_uses_primary_when_disabled(monkeypatch):
 
     assert result["model"] == "gpt-5"
     assert result["runtime"]["provider"] == "openrouter"
+
+
+def test_cli_turn_routing_applies_context_model_and_token_policy(monkeypatch):
+    cli = _import_cli()
+    config_copy = dict(cli.CLI_CONFIG)
+    config_copy["model_routing"] = {
+        "enabled": True,
+        "models_by_task": {"quick_reply": "openai/gpt-5.1-mini"},
+        "max_tokens_by_task": {"quick_reply": 512},
+    }
+    monkeypatch.setattr(cli, "CLI_CONFIG", config_copy)
+    shell = cli.HermesCLI(model="openai/gpt-5.5", compact=True, max_turns=1)
+    shell.provider = "openrouter"
+    shell.api_mode = "chat_completions"
+    shell.base_url = "https://openrouter.ai/api/v1"
+    shell.api_key = "sk-primary"
+
+    result = shell._resolve_turn_agent_config("ok?")
+
+    assert result["model"] == "openai/gpt-5.1-mini"
+    assert result["max_tokens"] == 512
+    assert result["reasoning_config"] == {"enabled": True, "effort": "low"}
+    assert not any(str(k).startswith("_hermes_") for k in (result["request_overrides"] or {}))
+
+
+def test_cli_turn_routing_does_not_send_openrouter_model_to_direct_provider(monkeypatch):
+    cli = _import_cli()
+    config_copy = dict(cli.CLI_CONFIG)
+    config_copy["model_routing"] = {"enabled": True}
+    monkeypatch.setattr(cli, "CLI_CONFIG", config_copy)
+    shell = cli.HermesCLI(model="claude-sonnet-4.6", compact=True, max_turns=1)
+    shell.provider = "anthropic"
+    shell.api_mode = "anthropic_messages"
+    shell.base_url = "https://api.anthropic.com"
+    shell.api_key = "sk-primary"
+
+    result = shell._resolve_turn_agent_config("ok?")
+
+    assert result["model"] == "claude-sonnet-4.6"
+    assert result["max_tokens"] == 768
+
+
+def test_cli_turn_routing_applies_provider_sort_policy(monkeypatch):
+    cli = _import_cli()
+    config_copy = dict(cli.CLI_CONFIG)
+    config_copy["model_routing"] = {
+        "enabled": True,
+        "provider_sort_by_task": {"quick_reply": "price"},
+    }
+    monkeypatch.setattr(cli, "CLI_CONFIG", config_copy)
+    shell = cli.HermesCLI(model="openai/gpt-5.5", compact=True, max_turns=1)
+    shell.provider = "openrouter"
+    shell.api_mode = "chat_completions"
+    shell.base_url = "https://openrouter.ai/api/v1"
+    shell.api_key = "sk-primary"
+
+    shell._resolve_turn_agent_config("ok?")
+
+    assert shell._pending_route_provider_sort == "price"
+
+
+def test_cli_background_task_sanitizes_internal_route_keys(monkeypatch):
+    cli = _import_cli()
+    shell = cli.HermesCLI(model="openai/gpt-5.5", compact=True, max_turns=1)
+
+    sanitized = shell._sanitize_request_overrides({
+        "_hermes_max_tokens": 512,
+        "_hermes_reasoning_config": {"enabled": True, "effort": "low"},
+        "service_tier": "priority",
+    })
+
+    assert sanitized == {"service_tier": "priority"}
 
 
 def test_cli_prefers_config_provider_over_stale_env_override(monkeypatch):

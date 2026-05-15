@@ -353,6 +353,14 @@ def build_session_context_prompt(
                 "Do not promise to perform these actions. If the user asks, explain "
                 "that you can only read messages sent directly to you and respond."
             )
+        lines.append("")
+        try:
+            from agent.model_router import DISCORD_CONCISE_STYLE_PROMPT
+            lines.append(DISCORD_CONCISE_STYLE_PROMPT)
+        except Exception:
+            lines.append(
+                "Discord communication policy: Be clear, concise, honest, and lead with status/answer first."
+            )
     elif context.source.platform == Platform.BLUEBUBBLES:
         lines.append("")
         lines.append(

@@ -435,7 +435,14 @@ def _ensure_hermes_home_managed(home: Path):
 # =============================================================================
 
 DEFAULT_CONFIG = {
-    "model": "",
+    "model": {
+        "default": "",
+        "provider": "",
+        "base_url": "",
+        "api_key": "",
+        "context_length": "",
+        "max_tokens": 8192,
+    },
     "providers": {},
     "fallback_providers": [],
     "credential_pool_strategies": {},
@@ -777,6 +784,62 @@ DEFAULT_CONFIG = {
             "guardrail_version": "",     # e.g. "1" or "DRAFT"
             "stream_processing_mode": "async",  # "sync" or "async"
             "trace": "disabled",         # "enabled", "disabled", or "enabled_full"
+        },
+    },
+
+    # Deterministic, context-driven per-turn routing.  This policy is
+    # intentionally heuristic (no LLM call): classify the user's request,
+    # choose an OpenRouter model tier, cap max output tokens, and set
+    # reasoning effort.  Users can replace these model IDs with local custom
+    # providers later (e.g. DGX Spark vLLM endpoints) without changing logic.
+    "model_routing": {
+        "enabled": False,
+        "default_model": "openai/gpt-5.1",
+        "coding_model": "openrouter/auto",
+        "department_model": "openai/gpt-5.1",
+        "research_model": "openai/gpt-5.5",
+        "frontier_model": "openai/gpt-5.5",
+        "hard_max_tokens": 16000,
+        "provider_sort": "price",
+        "models_by_task": {
+            "quick_reply": "openai/gpt-5.1-mini",
+            "status_update": "openai/gpt-5.1-mini",
+            "general": "openai/gpt-5.1",
+            "department_ops": "openai/gpt-5.1",
+            "engineering_implementation": "openrouter/auto",
+            "engineering_architecture": "openai/gpt-5.5",
+            "research_synthesis": "openai/gpt-5.5",
+            "sensitive_review": "openai/gpt-5.5",
+        },
+        "max_tokens_by_task": {
+            "quick_reply": 768,
+            "status_update": 1200,
+            "general": 2500,
+            "department_ops": 3000,
+            "engineering_implementation": 4500,
+            "engineering_architecture": 9000,
+            "research_synthesis": 7000,
+            "sensitive_review": 9000,
+        },
+        "reasoning_effort_by_task": {
+            "quick_reply": "low",
+            "status_update": "low",
+            "general": "medium",
+            "department_ops": "medium",
+            "engineering_implementation": "medium",
+            "engineering_architecture": "high",
+            "research_synthesis": "high",
+            "sensitive_review": "high",
+        },
+        "provider_sort_by_task": {
+            "quick_reply": "price",
+            "status_update": "price",
+            "general": "price",
+            "department_ops": "price",
+            "engineering_implementation": "throughput",
+            "engineering_architecture": "throughput",
+            "research_synthesis": "throughput",
+            "sensitive_review": "throughput",
         },
     },
 
@@ -4027,17 +4090,17 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
 
 
 def _normalize_root_model_keys(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Move stale root-level provider/base_url/context_length into model section.
+    """Move stale root-level model settings into the model section.
 
-    Some users (or older code) placed ``provider:``, ``base_url:``, or
-    ``context_length:`` at the config root instead of inside ``model:``.
-    These root-level keys are only used as a fallback when the corresponding
-    ``model.*`` key is empty — they never override an existing value.
+    Some users (or older code) placed ``provider:``, ``base_url:``,
+    ``context_length:``, or ``max_tokens:`` at the config root instead of
+    inside ``model:``. These root-level keys are only used as a fallback when
+    the corresponding ``model.*`` key is empty — they never override an existing value.
     After migration the root-level keys are removed so they can't cause
     confusion on subsequent loads.
     """
     # Only act if there are root-level keys to migrate
-    has_root = any(config.get(k) for k in ("provider", "base_url", "context_length"))
+    has_root = any(config.get(k) for k in ("provider", "base_url", "context_length", "max_tokens"))
     if not has_root:
         return config
 
@@ -4047,7 +4110,7 @@ def _normalize_root_model_keys(config: Dict[str, Any]) -> Dict[str, Any]:
         model = {"default": model} if model else {}
         config["model"] = model
 
-    for key in ("provider", "base_url", "context_length"):
+    for key in ("provider", "base_url", "context_length", "max_tokens"):
         root_val = config.get(key)
         if root_val and not model.get(key):
             model[key] = root_val

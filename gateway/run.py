@@ -1895,15 +1895,21 @@ class GatewayRunner:
 
         return model, runtime_kwargs
 
-    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
+    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict, source: Optional[SessionSource] = None, channel_prompt: str = "") -> dict:
         """Build the effective model/runtime config for a single turn.
 
-        Always uses the session's primary model/provider.  If `/fast` is
-        enabled and the model supports Priority Processing / Anthropic fast
-        mode, attach `request_overrides` so the API call is marked
-        accordingly.
+        Applies deterministic model_routing config before the API call: classify
+        the request, choose a model tier, cap max output tokens, and set
+        reasoning effort. If `/fast` is enabled, attach the provider-specific
+        fast-mode overrides as well.
         """
         from hermes_cli.models import resolve_fast_mode_overrides
+        from hermes_constants import parse_reasoning_effort
+        from agent.model_router import select_model_route
+        try:
+            user_config = _load_gateway_config()
+        except Exception:
+            user_config = {}
 
         runtime = {
             "api_key": runtime_kwargs.get("api_key"),
@@ -1914,28 +1920,48 @@ class GatewayRunner:
             "args": list(runtime_kwargs.get("args") or []),
             "credential_pool": runtime_kwargs.get("credential_pool"),
         }
+        routing_cfg = user_config.get("model_routing") if isinstance(user_config, dict) else {}
+        if not isinstance(routing_cfg, dict):
+            routing_cfg = {}
+        platform_name = source.platform.value if source is not None else "gateway"
+        decision = select_model_route(
+            user_message,
+            platform=platform_name,
+            channel_prompt=channel_prompt or "",
+            config=routing_cfg,
+            current_model=model,
+            current_provider=runtime.get("provider"),
+        )
+        effective_model = decision.model or model
+        effective_reasoning = parse_reasoning_effort(decision.reasoning_effort or "") or getattr(self, "_reasoning_config", None)
+        effective_service_tier = decision.service_tier or getattr(self, "_service_tier", None)
+
         route = {
-            "model": model,
+            "model": effective_model,
             "runtime": runtime,
+            "max_tokens": decision.max_tokens,
+            "reasoning_config": effective_reasoning,
+            "service_tier": effective_service_tier,
             "signature": (
-                model,
+                effective_model,
                 runtime["provider"],
                 runtime["base_url"],
                 runtime["api_mode"],
                 runtime["command"],
                 tuple(runtime["args"]),
+                decision.max_tokens,
+                repr(effective_reasoning),
+                effective_service_tier,
             ),
         }
 
-        service_tier = getattr(self, "_service_tier", None)
-        if not service_tier:
-            route["request_overrides"] = {}
-            return route
-
-        try:
-            overrides = resolve_fast_mode_overrides(route["model"])
-        except Exception:
-            overrides = None
+        overrides = {}
+        if effective_service_tier:
+            try:
+                overrides = resolve_fast_mode_overrides(route["model"]) or {}
+            except Exception:
+                overrides = {}
+        route["provider_sort"] = decision.provider_sort
         route["request_overrides"] = overrides or {}
         return route
 
@@ -10410,7 +10436,7 @@ class GatewayRunner:
             reasoning_config = self._resolve_session_reasoning_config(source=source)
             self._reasoning_config = reasoning_config
             self._service_tier = self._load_service_tier()
-            turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+            turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs, source=source)
 
             def run_sync():
                 agent = AIAgent(
@@ -10421,13 +10447,14 @@ class GatewayRunner:
                     verbose_logging=False,
                     enabled_toolsets=enabled_toolsets,
                     disabled_toolsets=disabled_toolsets,
-                    reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
+                    reasoning_config=turn_route.get("reasoning_config") or reasoning_config,
+                    service_tier=turn_route.get("service_tier") or self._service_tier,
+                    max_tokens=turn_route.get("max_tokens"),
                     request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
                     providers_order=pr.get("order"),
-                    provider_sort=pr.get("sort"),
+                    provider_sort=turn_route.get("provider_sort") or pr.get("sort") or "",
                     provider_require_parameters=pr.get("require_parameters", False),
                     provider_data_collection=pr.get("data_collection"),
                     session_id=task_id,
@@ -15259,7 +15286,7 @@ class GatewayRunner:
                 except Exception as _e:
                     logger.debug("interim_assistant_callback error: %s", _e)
 
-            turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs, source=source, channel_prompt=event_channel_prompt)
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -15301,13 +15328,14 @@ class GatewayRunner:
                     disabled_toolsets=disabled_toolsets,
                     ephemeral_system_prompt=combined_ephemeral or None,
                     prefill_messages=self._prefill_messages or None,
-                    reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
+                    reasoning_config=turn_route.get("reasoning_config") or reasoning_config,
+                    service_tier=turn_route.get("service_tier") or self._service_tier,
+                    max_tokens=turn_route.get("max_tokens"),
                     request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
                     providers_order=pr.get("order"),
-                    provider_sort=pr.get("sort"),
+                    provider_sort=turn_route.get("provider_sort") or pr.get("sort") or "",
                     provider_require_parameters=pr.get("require_parameters", False),
                     provider_data_collection=pr.get("data_collection"),
                     session_id=session_id,
@@ -15335,8 +15363,10 @@ class GatewayRunner:
             agent.stream_delta_callback = _stream_delta_cb
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
             agent.status_callback = _status_callback_sync
-            agent.reasoning_config = reasoning_config
-            agent.service_tier = self._service_tier
+            agent.reasoning_config = turn_route.get("reasoning_config") or reasoning_config
+            agent.service_tier = turn_route.get("service_tier") or self._service_tier
+            agent.max_tokens = turn_route.get("max_tokens")  # type: ignore[assignment]
+            agent.provider_sort = turn_route.get("provider_sort") or pr.get("sort") or ""
             agent.request_overrides = turn_route.get("request_overrides") or {}
 
             _bg_review_release = threading.Event()

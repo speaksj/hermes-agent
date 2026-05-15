@@ -61,8 +61,9 @@ model:
   #   API has since renamed it "max_output_tokens" for clarity.
   #   Leave unset to use the model's native output ceiling (recommended).
   #   Set only if you want to deliberately limit individual response length.
+  #   (Legacy root-level max_tokens is migrated into model.max_tokens.)
   #
-# max_tokens: 8192
+  # max_tokens: 8192
 
 # Named provider overrides (optional)
 # Use this for per-provider request timeouts, non-stream stale timeouts,
@@ -121,6 +122,47 @@ model:
 #   # Data policy: "allow" (default) or "deny" to exclude providers that may store data
 #   # data_collection: "deny"
 
+# =============================================================================
+# Turn-Level Model Routing and Token Budgets
+# =============================================================================
+# Optional deterministic routing for CLI and gateway turns. Hermes classifies
+# each user request locally (no extra LLM call), picks a model tier, applies a
+# per-task output-token cap, and sets reasoning effort. This is useful for busy
+# Discord/gateway installs where short status replies should not use the same
+# expensive model and 65k-token output budget as architecture reviews.
+#
+# Built-in model IDs below are OpenRouter/Nous-style IDs, so automatic model
+# switching is enabled only for those providers by default. Other providers keep
+# the current configured model unless you explicitly set models_by_task entries
+# that are valid for that provider.
+#
+# model_routing:
+#   enabled: true
+#   enabled_providers: ["openrouter", "nous"]
+#   hard_max_tokens: 16000
+#   provider_sort: "price"
+#   models_by_task:
+#     quick_reply: "openai/gpt-5.1-mini"
+#     status_update: "openai/gpt-5.1-mini"
+#     engineering_implementation: "openrouter/auto"
+#     engineering_architecture: "openai/gpt-5.5"
+#     sensitive_review: "openai/gpt-5.5"
+#   max_tokens_by_task:
+#     quick_reply: 768
+#     status_update: 1200
+#     general: 2500
+#     department_ops: 3000
+#     engineering_implementation: 4500
+#     engineering_architecture: 9000
+#     research_synthesis: 7000
+#     sensitive_review: 9000
+#   reasoning_effort_by_task:
+#     quick_reply: "low"
+#     status_update: "low"
+#     engineering_implementation: "medium"
+#     engineering_architecture: "high"
+#     sensitive_review: "high"
+#
 # =============================================================================
 # OpenRouter Response Caching (only applies when using OpenRouter)
 # =============================================================================

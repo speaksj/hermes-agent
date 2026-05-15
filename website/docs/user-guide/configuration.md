@@ -1093,6 +1093,41 @@ agent:
 
 When unset (default), reasoning effort defaults to "medium" — a balanced level that works well for most tasks. Setting a value overrides it — higher reasoning effort gives better results on complex tasks at the cost of more tokens and latency.
 
+### Turn-level model routing and output caps
+
+High-volume gateway installs can enable deterministic per-turn routing so routine replies use cheaper models and smaller output budgets while architecture, research, and sensitive reviews still escalate.
+
+```yaml
+model_routing:
+  enabled: true
+  enabled_providers: ["openrouter", "nous"]  # built-in model IDs use OpenRouter/Nous slugs
+  hard_max_tokens: 16000
+  provider_sort: "price"
+  models_by_task:
+    quick_reply: "openai/gpt-5.1-mini"
+    status_update: "openai/gpt-5.1-mini"
+    engineering_implementation: "openrouter/auto"
+    engineering_architecture: "openai/gpt-5.5"
+    sensitive_review: "openai/gpt-5.5"
+  max_tokens_by_task:
+    quick_reply: 768
+    status_update: 1200
+    general: 2500
+    department_ops: 3000
+    engineering_implementation: 4500
+    engineering_architecture: 9000
+    research_synthesis: 7000
+    sensitive_review: 9000
+  reasoning_effort_by_task:
+    quick_reply: "low"
+    status_update: "low"
+    engineering_implementation: "medium"
+    engineering_architecture: "high"
+    sensitive_review: "high"
+```
+
+Routing is local and heuristic; Hermes does not spend an extra model call to classify the turn. The built-in model choices only auto-switch for providers listed in `enabled_providers` (OpenRouter and Nous by default). Direct providers such as Anthropic, OpenAI, and custom endpoints keep the currently configured model unless you explicitly set `models_by_task` to provider-valid model names.
+
 You can also change the reasoning effort at runtime with the `/reasoning` command:
 
 ```
